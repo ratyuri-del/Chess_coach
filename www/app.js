@@ -41,6 +41,17 @@ const S = {user:LS.get('user','Crasher1984'), max:LS.get('max',300), rating:LS.g
 
 /* ================= PGN + analysis ================= */
 const winPct = cp => {cp=Math.max(-1000,Math.min(1000,cp));return 50+50*(2/(1+Math.exp(-0.00368208*cp))-1)};
+async function parsePGNAsync(text,onProg){
+  const parts=String(text).replace(/\r/g,'').split(/\n(?=\[Event )/).map(x=>x.trim()).filter(x=>x.startsWith('['));
+  const out=[];let t0=Date.now();
+  for(let i=0;i<parts.length;i++){
+    const g=parseGame(parts[i]);if(g&&g.plies.length)out.push(g);
+    if(Date.now()-t0>60){if(onProg)onProg(i+1,parts.length);await new Promise(r=>setTimeout(r,0));t0=Date.now()}
+  }
+  return out;
+}
+const saveParsed=games=>DB.set('parsed',JSON.stringify({v:2,games}));
+function loadingView(msg){$('v-lessons').innerHTML=`<div class="empty"><div class="spinner"></div><p style="margin-top:14px">${esc(msg)}</p></div>`}
 function parsePGN(text){
   return String(text).replace(/\r/g,'').split(/\n(?=\[Event )/).map(s=>s.trim()).filter(s=>s.startsWith('[')).map(parseGame).filter(g=>g&&g.plies.length);
 }
@@ -337,12 +348,13 @@ async function syncGames(user){
     if(!res.ok)throw new Error(`Lichess answered with error ${res.status}.`);
     let text='';
     if(res.body&&res.body.getReader){const rd=res.body.getReader(),dec=new TextDecoder();let n=0;
-      for(;;){const {done,value}=await rd.read();if(done)break;text+=dec.decode(value,{stream:true});const k=(text.match(/\[Event /g)||[]).length;if(k!==n){n=k;setMsg(`Downloading… ${n} games`)}}
+      for(;;){const {done,value}=await rd.read();if(done)break;const ch=dec.decode(value,{stream:true});text+=ch;const k=(ch.match(/\[Event /g)||[]).length;if(k){n+=k;setMsg(`Downloading… ${n} games`)}}
       text+=dec.decode();
     }else text=await res.text();
-    const games=parsePGN(text);
+    setMsg('Reading your games…');
+    const games=await parsePGNAsync(text,(i,n)=>setMsg(`Reading your games… ${i} of ${n}`));
     if(!games.length)throw new Error('No standard chess games found for this user.');
-    await DB.set('pgn',text);
+    await DB.set('pgn',text);await saveParsed(games);
     S.games=games;S.games.forEach(applyEvals);rebuild();
     S.lastSync=Date.now();LS.set('lastSync',S.lastSync);
     const mine=S.games.filter(g=>g.col);
@@ -578,9 +590,14 @@ document.addEventListener('keydown',e=>{if(e.key==='Escape')goBack()});
 (async()=>{
   board.draw(new Chess().fen());
   fetch('puzzles.json').then(r=>r.ok?r.json():{themes:{}}).then(j=>{S.puzzles=j.themes||{};if(tab==='puzzles'&&!stack.length)renderPuzzles()}).catch(()=>{S.puzzles={}});
-  const [pgn,evals]=await Promise.all([DB.get('pgn'),DB.get('evals')]);
+  loadingView('Opening your games…');
+  const [parsed,evals]=await Promise.all([DB.get('parsed'),DB.get('evals')]);
   S.evals=evals||{};
-  if(pgn){S.games=parsePGN(pgn);S.games.forEach(applyEvals);rebuild()}
+  let games=null;
+  try{const j=parsed&&JSON.parse(parsed);if(j&&j.v===2)games=j.games}catch(e){}
+  if(!games){const pgn=await DB.get('pgn');
+    if(pgn){games=await parsePGNAsync(pgn,(i,n)=>loadingView(`Reading your games… ${i} of ${n}`));saveParsed(games)}}
+  if(games){S.games=games;S.games.forEach(applyEvals);loadingView('Finding your mistakes…');await new Promise(r=>setTimeout(r,0));rebuild()}
   showTab('lessons');
   if(S.games.length)runEngine();
 })();
