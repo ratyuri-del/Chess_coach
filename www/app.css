@@ -65,3 +65,8 @@ label{display:block;font-weight:600;margin:14px 0 6px}
 a{color:var(--blue)}
 @media(min-width:900px){.play{display:grid;grid-template-columns:minmax(0,560px) minmax(0,1fr);max-width:1100px;gap:20px;padding:16px}.boardbox{border-radius:6px;overflow:hidden}}
 @media(prefers-reduced-motion:reduce){.pc{transition:none}.dot{animation:none}}
+.card.done{opacity:.6}
+.line{margin:10px 0 0;padding-left:22px}
+.line li{padding:3px 6px;border-radius:6px;margin-bottom:2px}
+.line li.on{background:var(--card2)}
+.line li::marker{color:var(--mut)}

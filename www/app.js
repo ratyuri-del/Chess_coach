@@ -36,7 +36,7 @@ const DB = {p:null,
   async set(k,v){try{const d=await this.open();await new Promise(res=>{const t=d.transaction('kv','readwrite');t.objectStore('kv').put(v,k);t.oncomplete=res;t.onerror=res})}catch(e){}}};
 
 const S = {user:LS.get('user','Crasher1984'), max:LS.get('max',300), rating:LS.get('rating',null), prating:LS.get('prating',null),
-  puz:LS.get('puz',{solved:{},stats:{}}), lastSync:LS.get('lastSync',null), games:[], mistakes:[], evals:{}, puzzles:null,
+  puz:LS.get('puz',{solved:{},stats:{}}), rev:LS.get('rev',{}), lines:LS.get('lines',{}), lastSync:LS.get('lastSync',null), games:[], mistakes:[], evals:{}, puzzles:null,
   engine:{busy:false,done:0,total:0,failed:false}, sync:{busy:false,msg:''}};
 
 /* ================= PGN + analysis ================= */
@@ -49,9 +49,11 @@ function parseGame(t){
   if(h.Variant&&!/^(standard|from position)$/i.test(h.Variant))return null;
   const body=t.split('\n').filter(l=>!l.startsWith('[')).join(' ');
   let c;try{c=h.FEN?new Chess(h.FEN):new Chess()}catch(e){return null}
-  const plies=[];let depth=0,hasEval=false;
+  const plies=[];let depth=0,hasEval=false,vOwner=null,vBuf=null;
   for(const tk of body.match(/\{[^}]*\}|\(|\)|[^\s(){}]+/g)||[]){
-    if(tk==='('){depth++;continue}if(tk===')'){depth--;continue}if(depth>0)continue;
+    if(tk==='('){depth++;if(depth===1){vOwner=plies[plies.length-1]||null;vBuf=[]}continue}
+    if(tk===')'){depth--;if(depth===0&&vOwner&&vBuf&&vBuf.length&&!vOwner.varSan)vOwner.varSan=vBuf;if(depth===0){vOwner=null;vBuf=null}continue}
+    if(depth>0){if(depth===1&&vBuf&&tk[0]!=='{'){const v=tk.replace(/^\d+\.+/,'').replace(/[?!]+$/,'');if(v&&!/^(1-0|0-1|1\/2-1\/2|\*)$/.test(v)&&v[0]!=='$')vBuf.push(v)}continue}
     if(tk[0]==='{'){const p=plies[plies.length-1];if(!p)continue;const cm=tk.slice(1,-1);
       const e=cm.match(/\[%eval\s+([^\]\s]+)/);
       if(e){hasEval=true;p.ev=e[1][0]==='#'?(e[1].includes('-')?-1:1)*(10000-Math.abs(parseInt(e[1].slice(1),10))*10):Math.round(parseFloat(e[1])*100)}
@@ -248,37 +250,45 @@ function renderLessons(){
   }
   const mine=S.games.filter(g=>g.col),done=mine.filter(analysed).length,cnt=themeCount();
   const order=Object.keys(LESSONS).sort((a,b)=>cnt[b]-cnt[a]),max=Math.max(1,...Object.values(cnt));
+  const nw={};S.mistakes.forEach(m=>{if(!isRev(m))nw[m.theme]=(nw[m.theme]||0)+1});
   v.innerHTML=engineBanner()+`<h2>Your lessons</h2><p class="mut small">From ${done} checked game${done===1?'':'s'} of ${mine.length}: ${S.mistakes.length} serious mistakes. Most frequent first.</p>`+
-    order.map((k,i)=>{const st=S.puz.stats[k]||{ok:0,n:0};return `<button class="card" data-l="${k}"><div class="spread"><div><h3>${i===0&&cnt[k]?'★ ':''}${esc(LESSONS[k].label)}</h3><span class="mut small">${cnt[k]} time${cnt[k]===1?'':'s'} in your games · puzzles solved ${st.ok}/${st.n}</span></div><span class="count">${cnt[k]}</span></div><div class="bar2"><span style="width:${cnt[k]/max*100}%"></span></div></button>`}).join('');
+    order.map((k,i)=>{const st=S.puz.stats[k]||{ok:0,n:0};return `<button class="card" data-l="${k}"><div class="spread"><div><h3>${i===0&&cnt[k]?'★ ':''}${esc(LESSONS[k].label)}</h3><span class="mut small">${cnt[k]} time${cnt[k]===1?'':'s'} in your games${nw[k]?` \u00b7 <b style="color:var(--acc2)">${nw[k]} new</b>`:''} \u00b7 puzzles ${st.ok}/${st.n}</span></div><span class="count">${cnt[k]}</span></div><div class="bar2"><span style="width:${cnt[k]/max*100}%"></span></div></button>`}).join('');
   v.querySelectorAll('[data-l]').forEach(b=>b.onclick=()=>{renderLesson(b.dataset.l);push('lesson',LESSONS[b.dataset.l].label,b.dataset.l)});
 }
 function renderLesson(k){
-  const L=LESSONS[k],ms=S.mistakes.filter(m=>m.theme===k),st=S.puz.stats[k]||{ok:0,n:0},v=$('v-lesson');
+  const L=LESSONS[k],ms=S.mistakes.filter(m=>m.theme===k),newN=ms.filter(m=>!isRev(m)).length,st=S.puz.stats[k]||{ok:0,n:0},v=$('v-lesson');
   v.innerHTML=`<p class="mut small">Seen ${ms.length} time${ms.length===1?'':'s'} in your games</p>
   <h2>The idea</h2><p>${esc(L.idea)}</p><div class="lesson"><b>Habit:</b> ${esc(L.habit)}</div>
   <div style="height:12px"></div><a class="btn" href="https://www.youtube.com/results?search_query=${encodeURIComponent(L.yt)}" target="_blank" rel="noopener">▶ Videos on this</a>
   <h2 style="margin-top:22px">From your games</h2>
-  ${ms.length?`<div class="examples">${ms.slice(0,12).map((m,i)=>`<button class="card" data-x="${i}"><span class="chip ${m.kind}">${m.kind}</span><h3 style="margin-top:6px">Move ${Math.floor(m.i/2)+1}</h3><span class="mut small">vs ${esc(opp(m.g))}<br>${esc(m.g.date)}</span></button>`).join('')}</div>
-  <button class="btn wide" id="lAll">Replay all ${ms.length} one by one</button>`:'<p class="mut">No examples yet. That’s good news, or the engine is still checking your games.</p>'}
+  ${ms.length?`<div class="examples">${ms.slice(0,12).map((m,i)=>`<button class="card${isRev(m)?' done':''}" data-x="${i}"><span class="chip ${m.kind}">${m.kind}</span>${isRev(m)?' <span class="ok">\u2713</span>':''}<h3 style="margin-top:6px">Move ${Math.floor(m.i/2)+1}</h3><span class="mut small">vs ${esc(opp(m.g))}<br>${esc(m.g.date)}</span></button>`).join('')}</div>
+  ${newN?`<button class="btn pri wide" id="lNew">Review ${newN} new mistake${newN===1?'':'s'}</button><div style="height:8px"></div>`:'<p class="ok">\u2713 All reviewed</p>'}<button class="btn wide" id="lAll">Replay all ${ms.length} from the start</button>`:'<p class="mut">No examples yet. That’s good news, or the engine is still checking your games.</p>'}
   <h2 style="margin-top:22px">Train</h2>
   <p>10 Lichess puzzles on this theme, around your level (${level()}). Solved so far: ${st.ok} of ${st.n}.</p>
   <button class="btn pri wide" id="lTrain">Start 10 puzzles</button>`;
   v.querySelectorAll('[data-x]').forEach(b=>b.onclick=()=>startReview(ms,+b.dataset.x,L.label));
   if($('lAll'))$('lAll').onclick=()=>startReview(ms,0,L.label);
+  if($('lNew'))$('lNew').onclick=()=>{const l=ms.filter(m=>!isRev(m));startReview(l,0,L.label)};
   $('lTrain').onclick=()=>startPuzzles(k);
 }
-let gamesShown=60;
+let gamesShown=60,gFilter='all';
+function revLine(g){const r=g.ms.filter(isRev).length,n=g.ms.length;
+  return r===n?`<span class="ok">\u2713 Reviewed</span> \u00b7 ${n} mistake${n===1?'':'s'}`:`${n} serious mistake${n===1?'':'s'}${r?` \u00b7 ${r} reviewed`:''}`}
 function renderGames(){
-  const v=$('v-games'),mine=S.games.filter(g=>g.col);
-  if(!mine.length){v.innerHTML=`<div class="empty mut">No games yet.</div>${syncForm('gUser')}`;return}
-  v.innerHTML=engineBanner()+`<div class="spread"><h2>${mine.length} games</h2><button class="btn" data-sync="gHidden">↻ Refresh</button></div><input type="hidden" id="gHidden" value="${esc(S.user)}">`+
+  const v=$('v-games'),all=S.games.filter(g=>g.col),mine=gFilter==='todo'?all.filter(g=>g.ms.some(m=>!isRev(m))):all;
+  if(!all.length){v.innerHTML=`<div class="empty mut">No games yet.</div>${syncForm('gUser')}`;return}
+  const todoN=all.filter(g=>g.ms.some(m=>!isRev(m))).length;
+  v.innerHTML=engineBanner()+`<div class="spread"><h2>${all.length} games</h2><button class="btn" data-sync="gHidden">↻ Refresh</button></div><input type="hidden" id="gHidden" value="${esc(S.user)}">
+    <div class="chips"><button data-f="all" class="${gFilter==='all'?'on':''}">All</button><button data-f="todo" class="${gFilter==='todo'?'on':''}">To review (${todoN})</button></div>`+
+    (mine.length?'':'<div class="empty mut">\u2713 Nothing left to review.</div>')+
     mine.slice(0,gamesShown).map((g,i)=>{const res=g.h.Result,won=(res==='1-0'&&g.col==='w')||(res==='0-1'&&g.col==='b'),draw=res==='1/2-1/2';
       return `<button class="card" data-g="${i}"><div class="spread"><h3>vs ${esc(opp(g))}${oppElo(g)?` <span class="mut small">(${esc(oppElo(g))})</span>`:''}</h3><span class="chip ${won?'win':draw?'':'loss'}">${won?'Won':draw?'Draw':'Lost'}</span></div>
       <div class="mut small">${esc(g.date)} · ${esc(g.h.Speed||g.h.Event||'')}${g.h.Opening?' · '+esc(g.h.Opening):''}</div>
-      <div class="small" style="margin-top:4px">${analysed(g)?(g.ms.length?`${g.ms.length} serious mistake${g.ms.length===1?'':'s'}`:'<span class="ok">No serious mistakes</span>'):'<span class="mut">Waiting for the engine…</span>'}</div></button>`}).join('')+
+      <div class="small" style="margin-top:4px">${analysed(g)?(g.ms.length?revLine(g):'<span class="ok">No serious mistakes</span>'):'<span class="mut">Waiting for the engine…</span>'}</div></button>`}).join('')+
     (mine.length>gamesShown?`<button class="btn wide" id="gMore">Show more</button>`:'');
-  v.querySelectorAll('[data-g]').forEach(b=>b.onclick=()=>{const g=mine[+b.dataset.g];if(g.ms.length)startReview(g.ms,0,'vs '+opp(g));else toast(analysed(g)?'No serious mistakes in this game.':'The engine hasn’t checked this game yet.')});
+  v.querySelectorAll('[data-g]').forEach(b=>b.onclick=()=>{const g=mine[+b.dataset.g];if(g.ms.length)startReview(g.ms,firstNew(g.ms),'vs '+opp(g));else toast(analysed(g)?'No serious mistakes in this game.':'The engine hasn’t checked this game yet.')});
   if($('gMore'))$('gMore').onclick=()=>{gamesShown+=60;renderGames()};
+  v.querySelectorAll('[data-f]').forEach(b=>b.onclick=()=>{gFilter=b.dataset.f;renderGames()});
 }
 let puzPick='mixed';
 function renderPuzzles(){
@@ -300,9 +310,11 @@ function renderSettings(){
   <button class="btn" id="sReset">Reset puzzle progress</button>
   <h2 style="margin-top:22px">Engine</h2><p class="mut small">Games without Lichess analysis are checked on your phone with Stockfish. ${Object.keys(S.evals).length} games checked so far.</p>
   <button class="btn" id="sRe">Check all games again</button>
-  <h2 style="margin-top:22px">About</h2><p class="mut small">Chess Coach 1.0, made for Crasher1984. Games and puzzles come from Lichess.org (the puzzle database is free, CC0). Engine: Stockfish (GPL). Piece set: cburnett.</p>`;
+  <h2 style="margin-top:22px">Reviewed mistakes</h2><p class="mut small">${Object.keys(S.rev).length} mistakes marked as reviewed.</p><button class="btn" id="sRev">Clear reviewed marks</button>
+  <h2 style="margin-top:22px">About</h2><p class="mut small">Chess Coach 1.1, made for Crasher1984. Games and puzzles come from Lichess.org (the puzzle database is free, CC0). Engine: Stockfish (GPL). Piece set: cburnett.</p>`;
   $('sMax').onchange=e=>{S.max=+e.target.value;LS.set('max',S.max)};
   $('sReset').onclick=()=>{if($('sReset').dataset.sure){S.puz={solved:{},stats:{}};S.prating=S.rating;LS.set('puz',S.puz);LS.set('prating',S.prating);toast('Puzzle progress reset');renderSettings()}else{$('sReset').dataset.sure=1;$('sReset').textContent='Tap again to confirm'}};
+  $('sRev').onclick=()=>{if($('sRev').dataset.sure){S.rev={};LS.set('rev',S.rev);toast('Reviewed marks cleared');renderSettings()}else{$('sRev').dataset.sure=1;$('sRev').textContent='Tap again to confirm'}};
   $('sRe').onclick=async()=>{S.evals={};await DB.set('evals',{});for(const g of S.games){if(g.engine){g.engine=false;g.plies.forEach(p=>{p.ev=null;p.bestUci=null})}}rebuild();runEngine();toast('Checking all games again');renderSettings()};
 }
 const level=()=>Math.round(S.prating||S.rating||1200);
@@ -358,11 +370,16 @@ async function getEngine(){
   for(const f of ['engine/stockfish-19-lite-single.js','engine/stockfish-19-asm.js']){try{eng=await startWorker(f);return eng}catch(e){}}
   throw new Error('no engine');
 }
-function evalFen(fen,ms){return new Promise(res=>{let cp=0,mate=null;
-  eng.onmessage=e=>{const l=String(e.data),m=l.match(/score (cp|mate) (-?\d+)/);
-    if(m){if(m[1]==='cp'){cp=+m[2];mate=null}else mate=+m[2]}
-    if(l.startsWith('bestmove')){const s=fen.split(' ')[1]==='w'?1:-1,v=mate!=null?(mate>0?1:-1)*(10000-Math.abs(mate)*10):cp;res({ev:s*v,best:l.split(' ')[1]})}};
-  eng.postMessage('position fen '+fen);eng.postMessage('go movetime '+ms)})}
+let engLock=Promise.resolve();
+function evalFen(fen,ms){
+  const job=()=>new Promise(res=>{let cp=0,mate=null,pv=[];
+    eng.onmessage=e=>{const l=String(e.data),m=l.match(/score (cp|mate) (-?\d+)/);
+      if(m){if(m[1]==='cp'){cp=+m[2];mate=null}else mate=+m[2]}
+      const q=l.match(/ pv (.+)$/);if(q)pv=q[1].trim().split(/\s+/);
+      if(l.startsWith('bestmove')){const s=fen.split(' ')[1]==='w'?1:-1,v=mate!=null?(mate>0?1:-1)*(10000-Math.abs(mate)*10):cp;res({ev:s*v,best:l.split(' ')[1],pv})}};
+    eng.postMessage('position fen '+fen);eng.postMessage('go movetime '+ms)});
+  const p=engLock.then(job);engLock=p.catch(()=>{});return p;
+}
 async function runEngine(){
   if(S.engine.busy)return;
   const todo=S.games.filter(g=>g.col&&!analysed(g));if(!todo.length)return;
@@ -396,24 +413,68 @@ function setInfo(meta,steps,say,btns){
   }
 }
 
+/* ================= better line ================= */
+const mkey=m=>m.g.id+':'+m.i;
+const isRev=m=>!!S.rev[mkey(m)];
+function markRev(m){if(!S.rev[mkey(m)]){S.rev[mkey(m)]=1;LS.set('rev',S.rev)}}
+function buildLine(m){
+  const p=m.g.plies[m.i],c=new Chess(p.fb),out=[];
+  const src=S.lines[mkey(m)]||null;
+  let list=null,uci=false;
+  if(p.varSan&&m.best){const t=new Chess(p.fb),f=t.move(p.varSan[0],{sloppy:true});if(f&&f.san===m.best.san)list=p.varSan}
+  if(!list&&src){list=src;uci=true}
+  if(!list)return null;
+  for(const x of list.slice(0,8)){const fb=c.fen();const mv=uci?c.move({from:x.slice(0,2),to:x.slice(2,4),promotion:x[4]||undefined}):c.move(x,{sloppy:true});if(!mv)break;mv.fb=fb;mv.fa=c.fen();out.push(mv)}
+  return out.length>1?out:null;
+}
+async function fetchLine(m){
+  const p=m.g.plies[m.i];
+  await getEngine();
+  let r=await evalFen(p.fb,900),pv=r.pv||[];
+  if(m.best&&(!pv.length||pv[0].slice(0,4)!==m.best.from+m.best.to)){
+    const c=new Chess(p.fb);c.move({from:m.best.from,to:m.best.to,promotion:m.best.promotion});
+    const r2=await evalFen(c.fen(),800);pv=[m.best.from+m.best.to+(m.best.promotion||'')].concat(r2.pv||[]);
+  }
+  if(pv.length>1){S.lines[mkey(m)]=pv.slice(0,8);LS.set('lines',S.lines)}
+}
+let lineTok=0;
+function playLine(line){
+  const tok=++lineTok;let k=0;
+  const next=()=>{if(tok!==lineTok||!R||k>=line.length)return;
+    const mv=line[k];document.querySelectorAll('.ln').forEach((el,j)=>el.classList.toggle('on',j===k));
+    board.animate(mv.fb,mv,mv.fa,{hl:[mv.from,mv.to],ar:[[mv.from,mv.to,k%2?'rep':'good']]},()=>{k++;setTimeout(next,900)})};
+  next();
+}
+function lineHtml(line){
+  return '<ol class="line">'+line.map((mv,k)=>`<li class="ln"><b>${k%2?'They':'You'}</b> ${moveWords(mv,k%2?'they':'you')}</li>`).join('')+'</ol>';
+}
+
 /* ================= mistake review ================= */
 let R=null;
 function startReview(list,i,title){stopPlay();R={list,i,step:0,steps:[]};push('play',title);openReview(i)}
+function firstNew(list){const k=list.findIndex(m=>!isRev(m));return k<0?0:k}
 function openReview(i){
   R.i=i;const m=R.list[i];board.orient=m.g.col;R.steps=mistakeSteps(m);showStep(0);
 }
 function showStep(k){
   const m=R.list[R.i];R.step=Math.max(0,Math.min(R.steps.length-1,k));const s=R.steps[R.step];
   const lastStep=R.step===R.steps.length-1,lastM=R.i===R.list.length-1;
-  setInfo(`<span class="chip ${m.kind}">${m.kind}</span><span class="chip">${esc(LESSONS[m.theme].short)}</span><span class="mut small">${R.i+1}/${R.list.length} · vs ${esc(opp(m.g))} · ${esc(m.g.date)}</span>`,
+  const wasRev=isRev(m);if(lastStep)markRev(m);lineTok++;
+  let txt=s.txt,line=null;
+  if(s.n==='Better'){line=buildLine(m);
+    if(line)txt=`Better: you could have ${moveWords(m.best,'you')}. Here is how it could go on:${lineHtml(line)}<div class="lesson"><b>Habit:</b> ${LESSONS[m.theme].habit}</div>`;
+    else{txt=s.txt.replace('<div class="lesson">','<p class="mut small" id="lnWait">Working out the next moves\u2026</p><div class="lesson">');
+      const key=mkey(m),st=R.step,ri=R.i,rr=R;fetchLine(m).then(()=>{if(R===rr&&R.i===ri&&R.step===st&&S.lines[key])showStep(st);else{const w=$('lnWait');if(w)w.remove()}}).catch(()=>{const w=$('lnWait');if(w)w.remove()})}}
+  setInfo(`<span class="chip ${m.kind}">${m.kind}</span><span class="chip">${esc(LESSONS[m.theme].short)}</span>${wasRev?'<span class="chip">\u2713 Reviewed</span>':''}<span class="mut small">${R.i+1}/${R.list.length} · vs ${esc(opp(m.g))} · ${esc(m.g.date)}</span>`,
     R.steps.map((x,j)=>`<button data-s="${j}" class="${j===R.step?'on':''}"><i style="background:${x.c}"></i>${j+1}. ${x.n}</button>`).join(''),
-    s.txt,
+    txt,
     [{t:'◀ Back',fn:()=>{if(R.step>0)showStep(R.step-1);else if(R.i>0){openReview(R.i-1);showStep(R.steps.length-1)}},dis:R.step===0&&R.i===0},
      {t:lastStep?(lastM?'Done ✓':'Next mistake ▶'):'Next ▶',pri:true,fn:()=>{if(!lastStep)showStep(R.step+1);else if(!lastM)openReview(R.i+1);else goBack()}},
      {t:'↻ Replay',fn:()=>showStep(R.step)},
      ...(m.g.url?[{t:'On Lichess ↗',href:`${m.g.url}${m.g.col==='b'?'/black':''}#${m.i+1}`}]:[])]);
   $('stepsBar').querySelectorAll('[data-s]').forEach(b=>b.onclick=()=>showStep(+b.dataset.s));
-  if(s.mv)board.animate(s.from,s.mv,s.fen,{ar:s.ar,hl:[s.mv.from,s.mv.to]});
+  if(line)playLine(line);
+  else if(s.mv)board.animate(s.from,s.mv,s.fen,{ar:s.ar,hl:[s.mv.from,s.mv.to]});
   else{board.tok++;board.draw(s.fen,{hl:s.last?[s.last.from,s.last.to]:[]})}
 }
 
