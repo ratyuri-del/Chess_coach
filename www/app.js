@@ -268,15 +268,13 @@ function renderLessons(){
 }
 function renderLesson(k){
   const L=LESSONS[k],ms=S.mistakes.filter(m=>m.theme===k),newN=ms.filter(m=>!isRev(m)).length,st=S.puz.stats[k]||{ok:0,n:0},v=$('v-lesson');
-  v.innerHTML=`<p class="mut small">Seen ${ms.length} time${ms.length===1?'':'s'} in your games</p>
-  <h2>The idea</h2><p>${esc(L.idea)}</p><div class="lesson"><b>Habit:</b> ${esc(L.habit)}</div>
-  <div style="height:12px"></div><a class="btn" href="https://www.youtube.com/results?search_query=${encodeURIComponent(L.yt)}" target="_blank" rel="noopener">▶ Videos on this</a>
-  <h2 style="margin-top:22px">From your games</h2>
-  ${ms.length?`<div class="examples">${ms.slice(0,12).map((m,i)=>`<button class="card${isRev(m)?' done':''}" data-x="${i}"><span class="chip ${m.kind}">${m.kind}</span>${isRev(m)?' <span class="ok">\u2713</span>':''}<h3 style="margin-top:6px">Move ${Math.floor(m.i/2)+1}</h3><span class="mut small">vs ${esc(opp(m.g))}<br>${esc(m.g.date)}</span></button>`).join('')}</div>
-  ${newN?`<button class="btn pri wide" id="lNew">Review ${newN} new mistake${newN===1?'':'s'}</button><div style="height:8px"></div>`:'<p class="ok">\u2713 All reviewed</p>'}<button class="btn wide" id="lAll">Replay all ${ms.length} from the start</button>`:'<p class="mut">No examples yet. That’s good news, or the engine is still checking your games.</p>'}
-  <h2 style="margin-top:22px">Train</h2>
-  <p>10 Lichess puzzles on this theme, around your level (${level()}). Solved so far: ${st.ok} of ${st.n}.</p>
-  <button class="btn pri wide" id="lTrain">Start 10 puzzles</button>`;
+  v.innerHTML=`<div class="stats"><div><b>${ms.length}</b><span>in your games</span></div><div><b>${newN}</b><span>to review</span></div><div><b>${st.ok}/${st.n}</b><span>puzzles</span></div></div>
+  <div class="lesson" style="margin:0 0 12px"><b>Habit:</b> ${esc(L.habit)}</div>
+  ${newN?`<button class="btn pri wide" id="lNew">Review ${newN} new mistake${newN===1?'':'s'}</button>`:(ms.length?'<p class="ok" style="margin:0">✓ All mistakes reviewed</p>':'')}
+  <div style="height:8px"></div><button class="btn pri wide" id="lTrain">Start 10 puzzles · level ${level()}</button>
+  <details class="idea"><summary>The idea behind this lesson</summary><p>${esc(L.idea)}</p><a class="btn" href="https://www.youtube.com/results?search_query=${encodeURIComponent(L.yt)}" target="_blank" rel="noopener">▶ Videos on this</a></details>
+  ${ms.length?`<div class="spread" style="margin-top:16px"><h3 style="margin:0">From your games</h3><button class="link" id="lAll">Replay all</button></div>
+  <div class="examples">${ms.slice(0,15).map((m,i)=>`<button class="card${isRev(m)?' done':''}" data-x="${i}"><span class="chip ${m.kind}">${m.kind}</span>${isRev(m)?' <span class="ok">✓</span>':''}<div style="font-weight:700;margin-top:4px">Move ${Math.floor(m.i/2)+1}</div><span class="mut small">vs ${esc(opp(m.g))}<br>${esc(m.g.date)}</span></button>`).join('')}</div>`:'<p class="mut" style="margin-top:16px">No examples from your games yet.</p>'}`;
   v.querySelectorAll('[data-x]').forEach(b=>b.onclick=()=>startReview(ms,+b.dataset.x,L.label));
   if($('lAll'))$('lAll').onclick=()=>startReview(ms,0,L.label);
   if($('lNew'))$('lNew').onclick=()=>{const l=ms.filter(m=>!isRev(m));startReview(l,0,L.label)};
