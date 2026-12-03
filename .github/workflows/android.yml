@@ -1,0 +1,63 @@
+name: Build Android app
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install
+        run: npm ci
+
+      - name: Build puzzle set from the Lichess puzzle database
+        run: |
+          curl -L --fail --retry 3 -o puzzles.csv.zst https://database.lichess.org/lichess_db_puzzle.csv.zst
+          zstd -d puzzles.csv.zst -o puzzles.csv
+          python3 scripts/build_puzzles.py puzzles.csv www/puzzles.json
+
+      - name: Create Android project
+        run: |
+          npx cap add android
+          rm -rf android/app/src/main/res/mipmap-anydpi-v26
+          rm -f android/app/src/main/res/mipmap-*/ic_launcher_foreground.png
+          cp -r icons/res/* android/app/src/main/res/
+          npx cap sync android
+
+      - name: Build APK
+        run: |
+          mkdir -p ~/.android && cp signing/debug.keystore ~/.android/debug.keystore
+          cd android && chmod +x gradlew && ./gradlew assembleDebug --no-daemon --stacktrace
+          cp app/build/outputs/apk/debug/app-debug.apk ../ChessCoach.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ChessCoach-apk
+          path: ChessCoach.apk
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Chess Coach (build ${{ github.run_number }})
+          body: Download ChessCoach.apk on your phone and open it to install or update.
+          files: ChessCoach.apk
+          make_latest: true

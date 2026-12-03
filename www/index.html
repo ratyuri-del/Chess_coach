@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#161512">
+<title>Chess Coach</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div id="app">
+  <header class="bar">
+    <button id="back" class="icon" hidden aria-label="Back">‹</button>
+    <h1 id="title">Lessons</h1>
+    <span id="engineDot" class="dot" hidden title="Engine is checking games"></span>
+  </header>
+  <main id="main">
+    <section id="v-lessons" class="view"></section>
+    <section id="v-games" class="view" hidden></section>
+    <section id="v-puzzles" class="view" hidden></section>
+    <section id="v-settings" class="view" hidden></section>
+    <section id="v-lesson" class="view" hidden></section>
+    <section id="v-play" class="view play" hidden>
+      <div class="boardbox"><svg id="board" viewBox="0 0 800 800" role="img" aria-label="Chess board"></svg></div>
+      <div class="info">
+        <div id="meta" class="meta"></div>
+        <div id="stepsBar" class="steps"></div>
+        <div id="say" class="say"></div>
+        <div id="btns" class="btns"></div>
+      </div>
+    </section>
+  </main>
+  <nav class="tabs" id="tabs">
+    <button data-v="lessons" class="on"><svg viewBox="0 0 24 24"><path d="M3 6.5 12 3l9 3.5-9 3.5z M6 9v5.5c0 1.5 3 3 6 3s6-1.5 6-3V9 M21 6.5V13"/></svg>Lessons</button>
+    <button data-v="games"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg>My games</button>
+    <button data-v="puzzles"><svg viewBox="0 0 24 24"><path d="M8 20h9M9 20c0-4 2-5 2-8-2 1-3 1-4 0l4-6c3 0 6 2 6 7 0 3-1 5-1 7"/></svg>Puzzles</button>
+    <button data-v="settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M5 19l2-2M17 7l2-2"/></svg>Settings</button>
+  </nav>
+  <div id="toast" class="toast" hidden></div>
+</div>
+<script src="lib/chess.js"></script>
+<script src="lib/pieces.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

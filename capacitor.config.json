@@ -1,0 +1,6 @@
+{
+  "appId": "com.ratner.chesscoach",
+  "appName": "Chess Coach",
+  "webDir": "www",
+  "android": { "backgroundColor": "#161512" }
+}
