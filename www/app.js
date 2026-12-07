@@ -36,8 +36,8 @@ const DB = {p:null,
   async set(k,v){try{const d=await this.open();await new Promise(res=>{const t=d.transaction('kv','readwrite');t.objectStore('kv').put(v,k);t.oncomplete=res;t.onerror=res})}catch(e){}}};
 
 const S = {user:LS.get('user','Crasher1984'), max:LS.get('max',300), rating:LS.get('rating',null), prating:LS.get('prating',null),
-  puz:LS.get('puz',{solved:{},stats:{}}), rev:LS.get('rev',{}), lines:LS.get('lines',{}), lastSync:LS.get('lastSync',null), games:[], mistakes:[], evals:{}, puzzles:null,
-  engine:{busy:false,done:0,total:0,failed:false}, sync:{busy:false,msg:''}};
+  puz:LS.get('puz',{solved:{},stats:{}}), rev:LS.get('rev',{}), lines:LS.get('lines',{}), lastSync:LS.get('lastSync',null), fullMax:LS.get('fullMax',0), games:[], mistakes:[], evals:{}, part:{}, puzzles:null,
+  engine:{busy:false,failed:false}, sync:{busy:false,msg:''}};
 
 /* ================= PGN + analysis ================= */
 const winPct = cp => {cp=Math.max(-1000,Math.min(1000,cp));return 50+50*(2/(1+Math.exp(-0.00368208*cp))-1)};
@@ -50,7 +50,9 @@ async function parsePGNAsync(text,onProg){
   }
   return out;
 }
-const saveParsed=games=>DB.set('parsed',JSON.stringify({v:2,games}));
+// Only the parsed game itself is stored; mistakes (ms) point back at the game and are rebuilt on load.
+const saveParsed=games=>DB.set('parsed',JSON.stringify({v:2,games},(k,v)=>k==='ms'||k==='engine'?undefined:v));
+const gameTime=g=>{const d=(g.h.UTCDate||'').replace(/\./g,'-'),t=g.h.UTCTime||'00:00:00';const x=Date.parse(`${d}T${t}Z`);return isNaN(x)?0:x};
 function loadingView(msg){$('v-lessons').innerHTML=`<div class="empty"><div class="spinner"></div><p style="margin-top:14px">${esc(msg)}</p></div>`}
 function parsePGN(text){
   return String(text).replace(/\r/g,'').split(/\n(?=\[Event )/).map(s=>s.trim()).filter(s=>s.startsWith('[')).map(parseGame).filter(g=>g&&g.plies.length);
@@ -240,9 +242,9 @@ let toastT;function toast(msg){const t=$('toast');t.textContent=msg;t.hidden=fal
 
 /* ================= screens ================= */
 function engineBanner(){
-  const mine=S.games.filter(g=>g.col),todo=mine.filter(g=>!analysed(g)).length;
+  const mine=S.games.filter(g=>g.col),done=mine.filter(analysed).length,todo=mine.length-done;
   if(S.sync.busy)return `<div class="banner">${esc(S.sync.msg)}</div>`;
-  if(S.engine.busy)return `<div class="banner">The engine is checking your games without Lichess analysis: ${S.engine.done} of ${S.engine.total} done. Lessons update as it goes.<div class="prog"><span style="width:${S.engine.total?S.engine.done/S.engine.total*100:0}%"></span></div></div>`;
+  if(S.engine.busy)return `<div class="banner">The engine is checking games that haven’t been checked yet: ${done} of ${mine.length} games done, ${todo} to go. Checked games are saved and never checked again. Lessons update as it goes.<div class="prog"><span style="width:${mine.length?done/mine.length*100:0}%"></span></div></div>`;
   if(S.engine.failed&&todo)return `<div class="banner">${todo} games have no analysis and the engine couldn’t start. On Lichess you can press "Request a computer analysis" on a game, then download again.</div>`;
   return '';
 }
@@ -324,7 +326,7 @@ function renderSettings(){
   $('sMax').onchange=e=>{S.max=+e.target.value;LS.set('max',S.max)};
   $('sReset').onclick=()=>{if($('sReset').dataset.sure){S.puz={solved:{},stats:{}};S.prating=S.rating;LS.set('puz',S.puz);LS.set('prating',S.prating);toast('Puzzle progress reset');renderSettings()}else{$('sReset').dataset.sure=1;$('sReset').textContent='Tap again to confirm'}};
   $('sRev').onclick=()=>{if($('sRev').dataset.sure){S.rev={};LS.set('rev',S.rev);toast('Reviewed marks cleared');renderSettings()}else{$('sRev').dataset.sure=1;$('sRev').textContent='Tap again to confirm'}};
-  $('sRe').onclick=async()=>{S.evals={};await DB.set('evals',{});for(const g of S.games){if(g.engine){g.engine=false;g.plies.forEach(p=>{p.ev=null;p.bestUci=null})}}rebuild();runEngine();toast('Checking all games again');renderSettings()};
+  $('sRe').onclick=async()=>{S.evals={};S.part={};await DB.set('evals',{});await DB.set('evalsPart',{});for(const g of S.games){if(g.engine){g.engine=false;g.plies.forEach(p=>{p.ev=null;p.bestUci=null})}}rebuild();runEngine();toast('Checking all games again');renderSettings()};
 }
 const level=()=>Math.round(S.prating||S.rating||1200);
 
@@ -341,7 +343,10 @@ async function syncGames(user){
       if(u.ok){const j=await u.json(),pf=j.perfs||{};const r=(pf.puzzle&&pf.puzzle.games>20&&pf.puzzle.rating)||(pf.rapid&&pf.rapid.rating)||(pf.blitz&&pf.blitz.rating)||null;
         if(r){S.rating=r;LS.set('rating',r);if(!S.prating||changed){S.prating=r;LS.set('prating',r)}}}
     }catch(e){if(/no user/.test(e.message))throw e}
-    const res=await fetch(`https://lichess.org/api/games/user/${encodeURIComponent(user)}?max=${S.max}&evals=true&literate=true&clocks=false&opening=true`,{headers:{Accept:'application/x-chess-pgn'}});
+    // Same user and no bigger download limit than before: ask Lichess only for games newer than the newest one we have.
+    const latest=Math.max(0,...S.games.map(gameTime));
+    const inc=!changed&&S.games.length>0&&latest>0&&S.max<=S.fullMax;
+    const res=await fetch(`https://lichess.org/api/games/user/${encodeURIComponent(user)}?max=${S.max}${inc?`&since=${latest+1000}`:''}&evals=true&literate=true&clocks=false&opening=true`,{headers:{Accept:'application/x-chess-pgn'}});
     if(res.status===429)throw new Error('Lichess says too many requests. Wait a minute and try again.');
     if(!res.ok)throw new Error(`Lichess answered with error ${res.status}.`);
     let text='';
@@ -350,13 +355,24 @@ async function syncGames(user){
       text+=dec.decode();
     }else text=await res.text();
     setMsg('Reading your games…');
-    const games=await parsePGNAsync(text,(i,n)=>setMsg(`Reading your games… ${i} of ${n}`));
-    if(!games.length)throw new Error('No standard chess games found for this user.');
-    await DB.set('pgn',text);await saveParsed(games);
+    const fresh=await parsePGNAsync(text,(i,n)=>setMsg(`Reading your games… ${i} of ${n}`));
+    let games,added;
+    if(inc){
+      const have=new Set(S.games.map(g=>g.id)),nw=fresh.filter(g=>!have.has(g.id));added=nw.length;
+      games=nw.concat(S.games).slice(0,S.max);
+      if(added){const old=await DB.get('pgn');await DB.set('pgn',text+(old?'\n\n'+old:''))}
+    }else{
+      if(!fresh.length)throw new Error('No standard chess games found for this user.');
+      games=fresh;added=fresh.length;await DB.set('pgn',text);
+      S.fullMax=S.max;LS.set('fullMax',S.max);
+    }
+    for(const g of games){delete g.ms;delete g.engine}
+    await saveParsed(games);
     S.games=games;S.games.forEach(applyEvals);rebuild();
     S.lastSync=Date.now();LS.set('lastSync',S.lastSync);
-    const mine=S.games.filter(g=>g.col);
-    S.sync={busy:false,msg:`Done: ${mine.length} games, ${mine.filter(g=>g.hasEval).length} with Lichess analysis.`};
+    const mine=S.games.filter(g=>g.col),todo=mine.filter(g=>!analysed(g)).length;
+    S.sync={busy:false,msg:inc?(added?`Done: ${added} new game${added===1?'':'s'}. ${todo?`${todo} still to check.`:'All games checked.'}`:'No new games since your last download.')
+      :`Done: ${mine.length} games, ${mine.filter(g=>g.hasEval).length} with Lichess analysis.`};
     toast(S.sync.msg);
     if(!stack.length)showTab('lessons');
     runEngine();
@@ -382,32 +398,51 @@ async function getEngine(){
 }
 let engLock=Promise.resolve();
 function evalFen(fen,ms){
-  const job=()=>new Promise(res=>{let cp=0,mate=null,pv=[];
-    eng.onmessage=e=>{const l=String(e.data),m=l.match(/score (cp|mate) (-?\d+)/);
+  const job=()=>new Promise((res,rej)=>{let cp=0,mate=null,pv=[];const w=eng;if(!w){rej(new Error('no engine'));return}
+    const stuck=setTimeout(()=>{w.onmessage=null;rej(new Error('stuck'))},ms+15000);
+    w.onmessage=e=>{const l=String(e.data),m=l.match(/score (cp|mate) (-?\d+)/);
       if(m){if(m[1]==='cp'){cp=+m[2];mate=null}else mate=+m[2]}
       const q=l.match(/ pv (.+)$/);if(q)pv=q[1].trim().split(/\s+/);
-      if(l.startsWith('bestmove')){const s=fen.split(' ')[1]==='w'?1:-1,v=mate!=null?(mate>0?1:-1)*(10000-Math.abs(mate)*10):cp;res({ev:s*v,best:l.split(' ')[1],pv})}};
-    eng.postMessage('position fen '+fen);eng.postMessage('go movetime '+ms)});
+      if(l.startsWith('bestmove')){clearTimeout(stuck);const s=fen.split(' ')[1]==='w'?1:-1,v=mate!=null?(mate>0?1:-1)*(10000-Math.abs(mate)*10):cp;res({ev:s*v,best:l.split(' ')[1],pv})}};
+    w.postMessage('position fen '+fen);w.postMessage('go movetime '+ms)});
   const p=engLock.then(job);engLock=p.catch(()=>{});return p;
 }
+// Checks only games that have no result yet. Results are saved per game (S.evals), and a game in progress
+// is saved every few moves (S.part), so closing the app never throws finished work away.
 async function runEngine(){
   if(S.engine.busy)return;
-  const todo=S.games.filter(g=>g.col&&!analysed(g));if(!todo.length)return;
-  S.engine={busy:true,done:0,total:todo.length,failed:false};$('engineDot').hidden=false;refreshVisible();
-  try{await getEngine()}catch(e){S.engine={busy:false,done:0,total:0,failed:true};$('engineDot').hidden=true;refreshVisible();return}
-  const run=++engRun;
-  for(const g of todo){
-    const ev=[],b={};
-    for(let i=0;i<g.plies.length;i++){
-      if(run!==engRun)return;
-      const p=g.plies[i],c=new Chess(p.fa);
-      ev[i]=c.in_checkmate()?(p.color==='w'?10000:-10000):c.game_over()?0:(await evalFen(p.fa,200)).ev;
-      if(p.color===g.col)b[i]=(await evalFen(p.fb,200)).best;
-    }
+  const pending=()=>S.games.filter(g=>g.col&&!analysed(g)&&!S.evals[g.id]);
+  if(!pending().length)return;
+  S.engine={busy:true,failed:false};$('engineDot').hidden=false;refreshVisible();
+  const run=++engRun;let errors=0;
+  for(let g;(g=pending()[0]);){
     if(run!==engRun)return;
-    S.evals[g.id]={ev,b};applyEvals(g);g.ms=findMistakes(g);
+    try{
+      await getEngine();
+      const pt=S.part[g.id]&&S.part[g.id].n===g.plies.length?S.part[g.id]:{n:g.plies.length,ev:[],b:{},i:0};
+      let unsaved=0;
+      for(let i=pt.i;i<g.plies.length;i++){
+        if(run!==engRun)return;
+        const p=g.plies[i],c=new Chess(p.fa);
+        pt.ev[i]=c.in_checkmate()?(p.color==='w'?10000:-10000):c.game_over()?0:(await evalFen(p.fa,200)).ev;
+        if(p.color===g.col)pt.b[i]=(await evalFen(p.fb,200)).best;
+        pt.i=i+1;
+        if(++unsaved>=10){unsaved=0;S.part[g.id]=pt;DB.set('evalsPart',S.part)}
+      }
+      S.evals[g.id]={ev:pt.ev,b:pt.b};delete S.part[g.id];
+      await DB.set('evals',S.evals);DB.set('evalsPart',S.part);
+      errors=0;
+    }catch(e){
+      // Engine stalled or crashed: restart it and carry on from the last saved point.
+      try{if(eng)eng.terminate()}catch(_){}
+      eng=null;engLock=Promise.resolve();
+      if(++errors>=3){S.engine={busy:false,failed:true};$('engineDot').hidden=true;refreshVisible();return}
+      continue;
+    }
+    // A download may have replaced S.games meanwhile, so update the current copy of this game.
+    for(const x of S.games)if(x.id===g.id){applyEvals(x);x.ms=findMistakes(x)}
     S.mistakes=[];S.games.forEach(x=>S.mistakes.push(...(x.ms||[])));
-    S.engine.done++;DB.set('evals',S.evals);refreshVisible();
+    refreshVisible();
   }
   S.engine.busy=false;$('engineDot').hidden=true;refreshVisible();
 }
@@ -589,8 +624,8 @@ document.addEventListener('keydown',e=>{if(e.key==='Escape')goBack()});
   board.draw(new Chess().fen());
   fetch('puzzles.json').then(r=>r.ok?r.json():{themes:{}}).then(j=>{S.puzzles=j.themes||{};if(tab==='puzzles'&&!stack.length)renderPuzzles()}).catch(()=>{S.puzzles={}});
   loadingView('Opening your games…');
-  const [parsed,evals]=await Promise.all([DB.get('parsed'),DB.get('evals')]);
-  S.evals=evals||{};
+  const [parsed,evals,part]=await Promise.all([DB.get('parsed'),DB.get('evals'),DB.get('evalsPart')]);
+  S.evals=evals||{};S.part=part||{};
   let games=null;
   try{const j=parsed&&JSON.parse(parsed);if(j&&j.v===2)games=j.games}catch(e){}
   if(!games){const pgn=await DB.get('pgn');
