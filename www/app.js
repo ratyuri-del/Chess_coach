@@ -36,7 +36,7 @@ const DB = {p:null,
   async set(k,v){try{const d=await this.open();await new Promise(res=>{const t=d.transaction('kv','readwrite');t.objectStore('kv').put(v,k);t.oncomplete=res;t.onerror=res})}catch(e){}}};
 
 const S = {user:LS.get('user','Crasher1984'), max:LS.get('max',300), rating:LS.get('rating',null), prating:LS.get('prating',null),
-  puz:LS.get('puz',{solved:{},stats:{}}), rev:LS.get('rev',{}), lines:LS.get('lines',{}), lastSync:LS.get('lastSync',null), fullMax:LS.get('fullMax',0), games:[], mistakes:[], evals:{}, part:{}, puzzles:null,
+  puz:LS.get('puz',{solved:{},stats:{}}), rev:LS.get('rev',{}), lines:LS.get('lines',{}), lastSync:LS.get('lastSync',null), repPrac:LS.get('repPrac',{}), repeats:[], fullMax:LS.get('fullMax',0), games:[], mistakes:[], evals:{}, part:{}, puzzles:null,
   engine:{busy:false,failed:false}, sync:{busy:false,msg:''}};
 
 /* ================= PGN + analysis ================= */
@@ -141,10 +141,53 @@ function applyEvals(g){
 function rebuild(){
   S.mistakes=[];
   for(const g of S.games){g.col=myColor(g,S.user);g.ms=findMistakes(g);S.mistakes.push(...g.ms)}
+  S.repeats=findRepeats();
 }
 const analysed=g=>g.hasEval||g.engine;
 const opp=g=>g.col==='w'?g.black:g.white;
 const oppElo=g=>g.col==='w'?g.h.BlackElo:g.h.WhiteElo;
+/* Repeated mistakes: the same position (pieces, side to move, castling rights) where you played the same
+   losing move in two or more different games. A smaller drop counts here than for a normal mistake,
+   because doing it again and again is what makes it worth fixing. */
+const REP_MIN=12;
+const posKey=fen=>fen.split(' ').slice(0,3).join(' ');
+function findRepeats(){
+  const map=new Map();
+  for(const g of S.games){
+    if(!g.col||!analysed(g))continue;
+    const sg=g.col==='w'?1:-1;
+    g.plies.forEach((p,i)=>{
+      if(p.color!==g.col)return;
+      const b=i?g.plies[i-1].ev:20,a=p.ev;if(b==null||a==null)return;
+      const wa=winPct(sg*a),d=winPct(sg*b)-wa;if(d<REP_MIN||wa>=90)return;
+      const k=posKey(p.fb)+'|'+p.from+p.to+(p.promotion||'');
+      let e=map.get(k);if(!e)map.set(k,e={key:k,fen:p.fb,col:g.col,hits:[]});
+      if(!e.hits.some(h=>h.g.id===g.id))e.hits.push({g,i,drop:d});
+    });
+  }
+  const out=[...map.values()].filter(e=>e.hits.length>=2);
+  for(const e of out){
+    e.hits.sort((a,b)=>gameTime(b.g)-gameTime(a.g));
+    const h=e.hits[0];e.mv=h.g.plies[h.i];e.move=Math.floor(h.i/2)+1;
+    e.drop=e.hits.reduce((s,x)=>s+x.drop,0)/e.hits.length;
+    e.lost=e.hits.filter(x=>{const r=x.g.h.Result;return (r==='1-0'&&x.g.col==='b')||(r==='0-1'&&x.g.col==='w')}).length;
+  }
+  return out.sort((a,b)=>b.hits.length-a.hits.length||b.drop-a.drop);
+}
+// Best move for a repeated mistake: from any of the games that has one, else from the engine on demand.
+function repBest(e){
+  if(e.best!==undefined)return e.best;
+  e.best=null;
+  for(const h of e.hits){const bm=bestMove(h.g.plies[h.i]);if(bm){e.best=bm;break}}
+  return e.best;
+}
+async function repBestEngine(e){
+  if(repBest(e))return e.best;
+  await getEngine();const r=await evalFen(e.fen,1200);
+  const c=new Chess(e.fen),mv=c.move({from:r.best.slice(0,2),to:r.best.slice(2,4),promotion:r.best[4]||undefined});
+  if(mv&&mv.from+mv.to!==e.mv.from+e.mv.to){mv.fb=e.fen;mv.fa=c.fen();e.best=mv}
+  return e.best;
+}
 const themeCount=()=>{const c={};for(const k in LESSONS)c[k]=0;S.mistakes.forEach(m=>c[m.theme]++);return c};
 
 /* ================= words ================= */
@@ -225,12 +268,12 @@ function display(view,title){
 }
 function showTab(t){tab=t;stack=[];stopPlay();renderTab(t);display(t)}
 function push(view,title,key){stack.push({view,title,key});display(view,title)}
-function stopPlay(){board.onTap=null;board.tok++;P=null;R=null}
+function stopPlay(){board.onTap=null;board.tok++;P=null;R=null;Q=null}
 function goBack(){
   if(!stack.length)return false;
   stack.pop();stopPlay();
   const top=stack[stack.length-1];
-  if(top){if(top.view==='lesson')renderLesson(top.key);display(top.view,top.title)}
+  if(top){if(top.view==='lesson')renderLesson(top.key);if(top.view==='repeat')renderRepeats();display(top.view,top.title)}
   else{renderTab(tab);display(tab)}
   return true;
 }
@@ -264,9 +307,28 @@ function renderLessons(){
   const mine=S.games.filter(g=>g.col),done=mine.filter(analysed).length,cnt=themeCount();
   const order=Object.keys(LESSONS).sort((a,b)=>cnt[b]-cnt[a]),max=Math.max(1,...Object.values(cnt));
   const nw={};S.mistakes.forEach(m=>{if(!isRev(m))nw[m.theme]=(nw[m.theme]||0)+1});
-  v.innerHTML=engineBanner()+`<h2>Your lessons</h2><p class="mut small">From ${done} checked game${done===1?'':'s'} of ${mine.length}: ${S.mistakes.length} serious mistakes. Most frequent first.</p>`+
+  v.innerHTML=engineBanner()+`<h2>Your lessons</h2><p class="mut small">From ${done} checked game${done===1?'':'s'} of ${mine.length}: ${S.mistakes.length} serious mistakes. Most frequent first.</p>`+repeatCard()+
     order.map((k,i)=>{const st=S.puz.stats[k]||{ok:0,n:0};return `<button class="card" data-l="${k}"><div class="spread"><div><h3>${i===0&&cnt[k]?'★ ':''}${esc(LESSONS[k].label)}</h3><span class="mut small">${cnt[k]} time${cnt[k]===1?'':'s'} in your games${nw[k]?` \u00b7 <b style="color:var(--acc2)">${nw[k]} new</b>`:''} \u00b7 puzzles ${st.ok}/${st.n}</span></div><span class="count">${cnt[k]}</span></div><div class="bar2"><span style="width:${cnt[k]/max*100}%"></span></div></button>`}).join('');
   v.querySelectorAll('[data-l]').forEach(b=>b.onclick=()=>{renderLesson(b.dataset.l);push('lesson',LESSONS[b.dataset.l].label,b.dataset.l)});
+  if($('repOpen'))$('repOpen').onclick=()=>{renderRepeats();push('repeat','Repeated mistakes')};
+}
+const repDone=e=>!!(S.repPrac[e.key]&&S.repPrac[e.key].ok);
+function repeatCard(){
+  const n=S.repeats.length;if(!n)return '';
+  const times=S.repeats.reduce((s,e)=>s+e.hits.length,0),left=S.repeats.filter(e=>!repDone(e)).length;
+  return `<button class="card rep" id="repOpen"><div class="spread"><div><h3>🔁 Repeated mistakes</h3><span class="mut small">${n} spot${n===1?'':'s'} where you made the same bad move in different games (${times} times in all)${left?` · <b style="color:var(--acc2)">${left} to practise</b>`:' · all practised'}</span></div><span class="count">${n}</span></div></button><h3 style="margin:16px 0 8px">By theme</h3>`;
+}
+function renderRepeats(){
+  const v=$('v-repeat'),L=S.repeats;
+  if(!L.length){v.innerHTML='<div class="empty mut">No repeated mistakes found yet.</div>';return}
+  v.innerHTML=`<p class="mut small">Each one is a position you reached in several games and made the same bad move every time. Fix it once and it stops costing you games. Most frequent first.</p>
+  ${L.some(e=>!repDone(e))?`<button class="btn pri wide" id="repAll">Practise all ${L.filter(e=>!repDone(e)).length}</button><div style="height:12px"></div>`:''}`+
+  L.map((e,i)=>{const g=e.hits[0].g,pr=S.repPrac[e.key];
+    return `<button class="card${repDone(e)?' done':''}" data-r="${i}"><div class="spread"><div><h3>${e.hits.length} times · move ${e.move}</h3>
+    <div class="mut small">As ${e.col==='w'?'White':'Black'}${g.h.Opening?' · '+esc(g.h.Opening):''}</div>
+    <div class="small" style="margin-top:4px">${e.lost?`Lost ${e.lost} of these ${e.hits.length} games`:`${e.hits.length} games`}${pr&&pr.ok?' · <span class="ok">✓ practised</span>':''}</div></div><span class="count">${e.hits.length}×</span></div></button>`}).join('');
+  v.querySelectorAll('[data-r]').forEach(b=>b.onclick=()=>startRepeat(L,+b.dataset.r));
+  if($('repAll'))$('repAll').onclick=()=>startRepeat(L.filter(e=>!repDone(e)),0);
 }
 function renderLesson(k){
   const L=LESSONS[k],ms=S.mistakes.filter(m=>m.theme===k),newN=ms.filter(m=>!isRev(m)).length,st=S.puz.stats[k]||{ok:0,n:0},v=$('v-lesson');
@@ -441,7 +503,7 @@ async function runEngine(){
     }
     // A download may have replaced S.games meanwhile, so update the current copy of this game.
     for(const x of S.games)if(x.id===g.id){applyEvals(x);x.ms=findMistakes(x)}
-    S.mistakes=[];S.games.forEach(x=>S.mistakes.push(...(x.ms||[])));
+    S.mistakes=[];S.games.forEach(x=>S.mistakes.push(...(x.ms||[])));S.repeats=findRepeats();
     refreshVisible();
   }
   S.engine.busy=false;$('engineDot').hidden=true;refreshVisible();
@@ -521,6 +583,91 @@ function showStep(k){
   if(line)playLine(line);
   else if(s.mv)board.animate(s.from,s.mv,s.fen,{ar:s.ar,hl:[s.mv.from,s.mv.to]});
   else{board.tok++;board.draw(s.fen,{hl:s.last?[s.last.from,s.last.to]:[]})}
+}
+
+/* ================= repeated-mistake practice ================= */
+let Q=null;
+function startRepeat(list,i){stopPlay();Q={list,i};push('play','Repeated mistake');openRepeat()}
+function repMeta(e){return `<span class="chip Blunder">${e.hits.length} times</span><span class="chip">Move ${e.move}</span><span class="mut small">${Q.i+1}/${Q.list.length} · you play ${e.col==='w'?'White':'Black'}</span>`}
+function repGames(e){
+  return '<div style="margin-top:12px"><b>Your games from this position:</b><ul class="line">'+e.hits.map(h=>{const g=h.g,r=g.h.Result,won=(r==='1-0'&&g.col==='w')||(r==='0-1'&&g.col==='b'),dr=r==='1/2-1/2';
+    return `<li>vs ${esc(opp(g))} · ${esc(g.date)} · ${won?'won':dr?'draw':'lost'}${g.url?` · <a href="${g.url}${g.col==='b'?'/black':''}#${h.i+1}" target="_blank" rel="noopener">open ↗</a>`:''}</li>`}).join('')+'</ul></div>';
+}
+function openRepeat(){
+  const e=Q.list[Q.i],c=new Chess(e.fen);board.orient=e.col;
+  Q.cur={e,c,sel:null,tries:0,done:false,busy:false};
+  repBest(e);
+  board.tok++;board.draw(e.fen);board.onTap=repTap;
+  repAsk(`You reached this exact position in <b>${e.hits.length} different games</b>, and every time you made the same bad move. Find a better move.`);
+  if(!e.best)repBestEngine(e).catch(()=>{});
+}
+function repAsk(say){
+  setInfo(repMeta(Q.cur.e),'',say,[{t:'Hint',fn:repHint},{t:'Show answer',fn:()=>repSolve(false)},{t:'What I played',fn:repShowMine}]);
+}
+function repTap(sq){
+  const cur=Q&&Q.cur;if(!cur||cur.done||cur.busy)return;
+  const c=cur.c,e=cur.e,pc=c.get(sq);
+  if(pc&&pc.color===c.turn()&&sq!==cur.sel){cur.sel=sq;board.draw(e.fen,{sel:sq,dots:c.moves({square:sq,verbose:true}).map(x=>x.to)});return}
+  if(!cur.sel)return;
+  const from=cur.sel;cur.sel=null;
+  const mv=c.move({from,to:sq,promotion:'q'});if(!mv){board.draw(e.fen);return}
+  const fa=c.fen();c.undo();
+  if(from+sq===e.mv.from+e.mv.to){
+    cur.tries++;cur.busy=true;
+    board.animate(e.fen,mv,fa,{ar:[[from,sq,'bad']]},()=>setTimeout(()=>{if(Q&&Q.cur===cur){board.draw(e.fen);cur.busy=false}},700));
+    repAsk('<span class="no">That’s the move you played in those games.</span> It’s the mistake. Try something else.');return;
+  }
+  if(e.best&&from+sq===e.best.from+e.best.to){board.animate(e.fen,mv,fa,{ar:[[from,sq,'good']]});repSolve(true);return}
+  // Another move: ask the engine whether it is just as good.
+  cur.busy=true;board.animate(e.fen,mv,fa,{hl:[from,sq]});repAsk('Checking your move…');
+  (async()=>{
+    let good=false;
+    try{await repBestEngine(e);const sg=e.col==='w'?1:-1,[a,b]=await Promise.all([evalFen(fa,700),evalFen(e.best?e.best.fa:fa,700)]);
+      good=winPct(sg*a.ev)>=winPct(sg*b.ev)-5}catch(_){}
+    if(!Q||Q.cur!==cur)return;
+    if(good){repSolve(true,mv);return}
+    cur.tries++;
+    setTimeout(()=>{if(Q&&Q.cur===cur){board.draw(e.fen);cur.busy=false}},500);
+    repAsk('<span class="no">Not good enough here.</span> Try again, or tap Hint.');
+  })();
+}
+async function repHint(){
+  const cur=Q.cur;if(cur.done||cur.busy)return;cur.tries++;
+  let b=cur.e.best;if(!b){repAsk('Asking the engine…');try{b=await repBestEngine(cur.e)}catch(_){}}
+  if(!b||!Q||Q.cur!==cur){if(Q&&Q.cur===cur)repAsk('Couldn’t get a hint right now.');return}
+  cur.sel=b.from;board.draw(cur.e.fen,{sel:b.from,dots:cur.c.moves({square:b.from,verbose:true}).map(x=>x.to)});
+  repAsk(`Hint: move your ${NAME[b.piece]}.`);
+}
+function repShowMine(){
+  const cur=Q.cur;if(cur.busy)return;const e=cur.e,h=e.hits[0],p=h.g.plies[h.i],r=h.g.plies[h.i+1],after=cur.done;
+  if(!after)cur.tries++;cur.busy=true;
+  board.animate(p.fb,p,p.fa,{ar:[[p.from,p.to,'bad']]},()=>{
+    if(!Q||Q.cur!==cur)return;
+    const done=()=>setTimeout(()=>{if(Q&&Q.cur===cur){if(after&&e.best)board.draw(e.best.fa,{ar:[[e.best.from,e.best.to,'good']]});else board.draw(e.fen);cur.busy=false}},1600);
+    if(r)setTimeout(()=>{if(Q&&Q.cur===cur)board.animate(p.fa,r,r.fa,{ar:[[p.from,p.to,'bad'],[r.from,r.to,'rep']]},done)},700);else done();
+  });
+  if(after)return;
+  const m=S.mistakes.find(x=>x.g===h.g&&x.i===h.i);
+  repAsk(`In your games you ${moveWords(p,'you')}.`+(r?` They ${moveWords(r,'they')}.`:'')+(m?`<div class="lesson">${lessonWords(m)}</div>`:'')+' Now find a better move.');
+}
+async function repSolve(byYou,mine){
+  const cur=Q.cur;if(cur.done)return;cur.done=true;cur.busy=false;board.onTap=null;
+  const e=cur.e;let b=e.best;
+  if(!b){setInfo(repMeta(e),'','Asking the engine for the better move…',[]);try{b=await repBestEngine(e)}catch(_){}}
+  if(!Q||Q.cur!==cur)return;
+  const ok=byYou&&cur.tries===0;
+  if(byYou){const pr=S.repPrac[e.key]||(S.repPrac[e.key]={ok:0,n:0});pr.n++;if(ok)pr.ok++;LS.set('repPrac',S.repPrac)}
+  if(!byYou&&b)board.animate(e.fen,b,b.fa,{ar:[[b.from,b.to,'good']]});
+  const h=e.hits[0],p=h.g.plies[h.i];
+  let head=byYou?(ok?'<span class="ok">✓ Right first time!</span> ':'<span class="ok">✓ Found it.</span> Try it again later to make it stick. '):'';
+  if(mine&&b&&mine.from+mine.to!==b.from+b.to)head+=`Your move is fine too. The engine’s choice: ${moveWords(b,'you').replace(/^moved/,'move').replace(/^castled/,'castle')}.`;
+  else if(b)head+=`Better: ${moveWords(b,'you').replace(/^moved/,'move').replace(/^castled/,'castle')}.`;
+  else head+='The engine could not be reached right now.';
+  const last=Q.i===Q.list.length-1;
+  setInfo(repMeta(e),'',`${head}<div class="lesson">Next time you reach this position, remember: <b>not</b> ${moveWords(p,'you').replace(/^moved/,'moving').replace(/^castled/,'castling')}.</div>${repGames(e)}`,
+    [{t:last?'Done ✓':'Next ▶',pri:true,fn:()=>{if(last)goBack();else{Q.i++;openRepeat()}}},
+     {t:'Try again',fn:()=>openRepeat()},
+     {t:'What I played',fn:repShowMine}]);
 }
 
 /* ================= puzzles ================= */

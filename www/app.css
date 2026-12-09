@@ -82,3 +82,4 @@ a{color:var(--blue)}
 .idea[open]{padding-bottom:14px}
 .link{background:none;border:0;color:var(--blue);font:inherit;font-size:15px;min-height:44px;padding:0 4px;cursor:pointer}
 .examples .card{flex:0 0 150px;padding:10px 12px}
+.card.rep{border:1px solid var(--acc);background:linear-gradient(var(--card2),var(--card))}
