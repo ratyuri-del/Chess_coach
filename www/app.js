@@ -36,7 +36,7 @@ const DB = {p:null,
   async set(k,v){try{const d=await this.open();await new Promise(res=>{const t=d.transaction('kv','readwrite');t.objectStore('kv').put(v,k);t.oncomplete=res;t.onerror=res})}catch(e){}}};
 
 const S = {user:LS.get('user','Crasher1984'), max:LS.get('max',300), rating:LS.get('rating',null), prating:LS.get('prating',null),
-  puz:LS.get('puz',{solved:{},stats:{}}), rev:LS.get('rev',{}), lines:LS.get('lines',{}), lastSync:LS.get('lastSync',null), repPrac:LS.get('repPrac',{}), repeats:[], fullMax:LS.get('fullMax',0), games:[], mistakes:[], evals:{}, part:{}, puzzles:null,
+  puz:LS.get('puz',{solved:{},stats:{}}), rev:LS.get('rev',{}), lines:LS.get('lines',{}), bestU:LS.get('bestU',{}), lastSync:LS.get('lastSync',null), repPrac:LS.get('repPrac',{}), repeats:[], fullMax:LS.get('fullMax',0), games:[], mistakes:[], evals:{}, part:{}, puzzles:null,
   engine:{busy:false,failed:false}, sync:{busy:false,msg:''}};
 
 /* ================= PGN + analysis ================= */
@@ -51,7 +51,7 @@ async function parsePGNAsync(text,onProg){
   return out;
 }
 // Only the parsed game itself is stored; mistakes (ms) point back at the game and are rebuilt on load.
-const saveParsed=games=>DB.set('parsed',JSON.stringify({v:2,games},(k,v)=>k==='ms'||k==='engine'?undefined:v));
+const saveParsed=games=>DB.set('parsed',JSON.stringify({v:3,games},(k,v)=>k==='ms'||k==='engine'?undefined:v));
 const gameTime=g=>{const d=(g.h.UTCDate||'').replace(/\./g,'-'),t=g.h.UTCTime||'00:00:00';const x=Date.parse(`${d}T${t}Z`);return isNaN(x)?0:x};
 function loadingView(msg){$('v-lessons').innerHTML=`<div class="empty"><div class="spinner"></div><p style="margin-top:14px">${esc(msg)}</p></div>`}
 function parsePGN(text){
@@ -70,7 +70,7 @@ function parseGame(t){
     if(tk[0]==='{'){const p=plies[plies.length-1];if(!p)continue;const cm=tk.slice(1,-1);
       const e=cm.match(/\[%eval\s+([^\]\s]+)/);
       if(e){hasEval=true;p.ev=e[1][0]==='#'?(e[1].includes('-')?-1:1)*(10000-Math.abs(parseInt(e[1].slice(1),10))*10):Math.round(parseFloat(e[1])*100)}
-      const j=cm.match(/(Inaccuracy|Mistake|Blunder)\.\s+(\S+?) was best/);if(j)p.bestSan=j[2];
+      const j=cm.match(/(\S+) was best\./);if(j)p.bestSan=j[1];
       continue}
     let s=tk.replace(/^\d+\.+/,'');
     if(!s||/^(1-0|0-1|1\/2-1\/2|\*)$/.test(s)||s[0]==='$')continue;
@@ -128,7 +128,7 @@ function findMistakes(g){
     if(p.color!==g.col)return;
     const b=i?g.plies[i-1].ev:20,a=p.ev;if(b==null||a==null)return;
     const wa=winPct(sg*a),d=winPct(sg*b)-wa;if(d<20||wa>=90)return;
-    const m={g,i,drop:d,kind:d>=30?'Blunder':'Mistake'};m.best=bestMove(p);classify(m);out.push(m);
+    const m={g,i,drop:d,kind:d>=30?'Blunder':'Mistake'};m.best=bestMove(p)||bestMove({fb:p.fb,san:p.san,bestUci:S.bestU[g.id+':'+i]});classify(m);out.push(m);
   });
   return out;
 }
@@ -218,8 +218,44 @@ function mistakeSteps(m){
   const st=[{n:'Before',c:'var(--line)',fen:p.fb,last:m.i?g.plies[m.i-1]:null,txt:`<b>Move ${mn}.</b> You’re playing ${g.col==='w'?'White':'Black'}. Before you continue, look for checks, captures and threats for both sides.`}];
   st.push({n:'Your move',c:'var(--bad)',from:p.fb,mv:p,fen:p.fa,ar:[[p.from,p.to,'bad']],txt:`You ${moveWords(p,'you')}.`+(r?'':`<div class="lesson">${lessonWords(m)}</div>`)});
   if(r)st.push({n:'Their answer',c:'var(--rep)',from:p.fa,mv:r,fen:r.fa,ar:[[p.from,p.to,'bad'],[r.from,r.to,'rep']],txt:`They ${moveWords(r,'they')}.<div class="lesson">${lessonWords(m)}</div>`});
-  if(m.best)st.push({n:'Better',c:'var(--good)',from:p.fb,mv:m.best,fen:m.best.fa,ar:[[m.best.from,m.best.to,'good']],txt:`Better: you could have ${moveWords(m.best,'you')}.<div class="lesson"><b>Habit:</b> ${LESSONS[m.theme].habit}</div>`});
+  if(m.best)st.push({n:'Better',c:'var(--good)',from:p.fb,mv:m.best,fen:m.best.fa,ar:[[m.best.from,m.best.to,'good']],txt:betterTxt(m,null)});
+  else st.push({n:'Better',c:'var(--good)',fen:p.fb,wait:true,txt:`<p class="mut small">Asking the engine for a better move\u2026</p><div class="lesson"><b>Habit:</b> ${LESSONS[m.theme].habit}</div>`});
   return st;
+}
+// Plain-words reason why the engine's move beats the one you played.
+function whyBetter(m){
+  const b=m.best,r=m.reply,out=[];
+  const c=new Chess(b.fa);
+  if(c.in_checkmate())return 'It is checkmate on the spot.';
+  if(b.captured)out.push(`it wins their ${NAME[b.captured]}`);
+  if(r){
+    const t=new Chess(b.fa),x=t.move({from:r.from,to:r.to,promotion:r.promotion||'q'});
+    if(!x)out.push(`their ${NAME[r.piece]} can no longer go to ${r.to}`);
+    else if(r.san.includes('#')&&!t.in_checkmate())out.push('their checkmate no longer works');
+    else if(r.captured&&!x.captured)out.push(`they can no longer take your ${NAME[r.captured]}`);
+  }
+  if(m.theme==='hang'){const h=hanging(b.fa,null);if(!h||h.gain<2)out.push('none of your pieces is left hanging')}
+  if(m.theme==='mate'&&!out.some(x=>x.includes('checkmate')))out.push('your king stays protected');
+  if(!out.length&&b.san.includes('+'))out.push('it gives check and keeps them busy');
+  if(!out.length)out.push('it keeps your position solid instead of giving them a chance');
+  return 'Why it’s better: '+out.join(', and ')+'.';
+}
+function betterTxt(m,line){
+  const p=m.g.plies[m.i];
+  return `<b>Better move:</b> instead of moving your ${NAME[p.piece]} from ${p.from} to ${p.to} (red arrow), you could have ${moveWords(m.best,'you')} (green arrow).`+
+    `<div class="lesson">${whyBetter(m)}</div>`+(line?`Here is how it could go on:${lineHtml(line)}`:'')+
+    `<div class="lesson"><b>Habit:</b> ${LESSONS[m.theme].habit}</div>`;
+}
+// No best move known (Lichess gave none, or the engine has not stored one): ask the engine now and remember it.
+async function ensureBest(m){
+  if(m.best)return m.best;
+  const p=m.g.plies[m.i];await getEngine();
+  const r=await evalFen(p.fb,1200);
+  if(!r.best||r.best.slice(0,4)===p.from+p.to)return null;
+  S.bestU[mkey(m)]=r.best;LS.set('bestU',S.bestU);
+  m.best=bestMove({fb:p.fb,san:p.san,bestUci:r.best});
+  if(m.best&&r.pv&&r.pv.length>3&&r.pv[0]===r.best){S.lines[mkey(m)]=r.pv.slice(0,8);LS.set('lines',S.lines)}
+  return m.best;
 }
 
 /* ================= board ================= */
@@ -568,8 +604,12 @@ function showStep(k){
   const lastStep=R.step===R.steps.length-1,lastM=R.i===R.list.length-1;
   const wasRev=isRev(m);if(lastStep)markRev(m);lineTok++;
   let txt=s.txt,line=null;
-  if(s.n==='Better'){line=buildLine(m);
-    if(line)txt=`Better: you could have ${moveWords(m.best,'you')}. Here is how it could go on:${lineHtml(line)}<div class="lesson"><b>Habit:</b> ${LESSONS[m.theme].habit}</div>`;
+  if(s.wait){const st=R.step,ri=R.i,rr=R;
+    ensureBest(m).then(b=>{if(R!==rr||R.i!==ri)return;R.steps=mistakeSteps(m);
+      if(b){if(R.step===st)showStep(st)}else if(R.step===st)$('say').innerHTML=`The engine thinks there was no clearly better move here.<div class="lesson"><b>Habit:</b> ${LESSONS[m.theme].habit}</div>`})
+    .catch(()=>{if(R===rr&&R.i===ri&&R.step===st)$('say').innerHTML='Couldn’t start the engine to find a better move.'})}
+  else if(s.n==='Better'){line=buildLine(m);
+    if(line)txt=betterTxt(m,line);
     else{txt=s.txt.replace('<div class="lesson">','<p class="mut small" id="lnWait">Working out the next moves\u2026</p><div class="lesson">');
       const key=mkey(m),st=R.step,ri=R.i,rr=R;fetchLine(m).then(()=>{if(R===rr&&R.i===ri&&R.step===st&&S.lines[key])showStep(st);else{const w=$('lnWait');if(w)w.remove()}}).catch(()=>{const w=$('lnWait');if(w)w.remove()})}}
   setInfo(`<span class="chip ${m.kind}">${m.kind}</span><span class="chip">${esc(LESSONS[m.theme].short)}</span>${wasRev?'<span class="chip">\u2713 Reviewed</span>':''}<span class="mut small">${R.i+1}/${R.list.length} · vs ${esc(opp(m.g))} · ${esc(m.g.date)}</span>`,
@@ -580,7 +620,11 @@ function showStep(k){
      {t:'↻ Replay',fn:()=>showStep(R.step)},
      ...(m.g.url?[{t:'On Lichess ↗',href:`${m.g.url}${m.g.col==='b'?'/black':''}#${m.i+1}`}]:[])]);
   $('stepsBar').querySelectorAll('[data-s]').forEach(b=>b.onclick=()=>showStep(+b.dataset.s));
-  if(line)playLine(line);
+  if(s.n==='Better'&&m.best){const p=m.g.plies[m.i],tok=++board.tok;
+    board.draw(p.fb,{ar:[[p.from,p.to,'bad'],[m.best.from,m.best.to,'good']],hl:[m.best.from]});
+    setTimeout(()=>{if(tok!==board.tok||!R||R.list[R.i]!==m||R.steps[R.step]!==s)return;
+      if(line)playLine(line);else board.animate(s.from,s.mv,s.fen,{ar:s.ar,hl:[s.mv.from,s.mv.to]})},1800)}
+  else if(line)playLine(line);
   else if(s.mv)board.animate(s.from,s.mv,s.fen,{ar:s.ar,hl:[s.mv.from,s.mv.to]});
   else{board.tok++;board.draw(s.fen,{hl:s.last?[s.last.from,s.last.to]:[]})}
 }
@@ -774,7 +818,7 @@ document.addEventListener('keydown',e=>{if(e.key==='Escape')goBack()});
   const [parsed,evals,part]=await Promise.all([DB.get('parsed'),DB.get('evals'),DB.get('evalsPart')]);
   S.evals=evals||{};S.part=part||{};
   let games=null;
-  try{const j=parsed&&JSON.parse(parsed);if(j&&j.v===2)games=j.games}catch(e){}
+  try{const j=parsed&&JSON.parse(parsed);if(j&&j.v===3)games=j.games}catch(e){}
   if(!games){const pgn=await DB.get('pgn');
     if(pgn){games=await parsePGNAsync(pgn,(i,n)=>loadingView(`Reading your games… ${i} of ${n}`));saveParsed(games)}}
   if(games){S.games=games;S.games.forEach(applyEvals);loadingView('Finding your mistakes…');await new Promise(r=>setTimeout(r,0));rebuild()}
