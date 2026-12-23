@@ -215,8 +215,8 @@ function lessonWords(m){
 }
 function mistakeSteps(m){
   const g=m.g,p=g.plies[m.i],r=m.reply,mn=Math.floor(m.i/2)+1;
-  const st=[{n:'Before',c:'var(--line)',fen:p.fb,last:m.i?g.plies[m.i-1]:null,txt:`<b>Move ${mn}.</b> You’re playing ${g.col==='w'?'White':'Black'}. Before you continue, look for checks, captures and threats for both sides.`}];
-  st.push({n:'Your move',c:'var(--bad)',from:p.fb,mv:p,fen:p.fa,ar:[[p.from,p.to,'bad']],txt:`You ${moveWords(p,'you')}.`+(r?'':`<div class="lesson">${lessonWords(m)}</div>`)});
+  const st=[{n:'Your turn',c:'var(--acc2)',fen:p.fb,try:true,last:m.i?g.plies[m.i-1]:null,txt:`<b>Move ${mn}.</b> You’re playing ${g.col==='w'?'White':'Black'}, and this is where it went wrong in the game. What would you play now? Tap a piece, then the square you want.`}];
+  st.push({n:'In the game',c:'var(--bad)',from:p.fb,mv:p,fen:p.fa,ar:[[p.from,p.to,'bad']],txt:`You ${moveWords(p,'you')}.`+(r?'':`<div class="lesson">${lessonWords(m)}</div>`)});
   if(r)st.push({n:'Their answer',c:'var(--rep)',from:p.fa,mv:r,fen:r.fa,ar:[[p.from,p.to,'bad'],[r.from,r.to,'rep']],txt:`They ${moveWords(r,'they')}.<div class="lesson">${lessonWords(m)}</div>`});
   if(m.best)st.push({n:'Better',c:'var(--good)',from:p.fb,mv:m.best,fen:m.best.fa,ar:[[m.best.from,m.best.to,'good']],txt:betterTxt(m,null)});
   else st.push({n:'Better',c:'var(--good)',fen:p.fb,wait:true,txt:`<p class="mut small">Asking the engine for a better move\u2026</p><div class="lesson"><b>Habit:</b> ${LESSONS[m.theme].habit}</div>`});
@@ -592,8 +592,137 @@ function lineHtml(line){
   return '<ol class="line">'+line.map((mv,k)=>`<li class="ln"><b>${k%2?'They':'You'}</b> ${moveWords(mv,k%2?'they':'you')}</li>`).join('')+'</ol>';
 }
 
+/* ================= judging a move you try ================= */
+const TRY_GOOD=5,TRY_CLOSE=10,TRY_BAD=20; // win% given up compared with the best move
+// What a tried move leads to: how it compares with the best move, their strongest answer, and the reason in plain words.
+async function judgeTry(col,mv,fa,baseFen){
+  const sg=col==='w'?1:-1,p=Object.assign({},mv,{fa});
+  if(new Chess(fa).in_checkmate())return {level:'good',reply:null,why:''};
+  await getEngine();
+  const [a,b]=await Promise.all([evalFen(fa,700),evalFen(baseFen,700)]);
+  const mine=winPct(sg*a.ev),gap=winPct(sg*b.ev)-mine;p.ev=a.ev;
+  const level=gap<=TRY_GOOD?'good':gap<=TRY_CLOSE?'close':'bad';
+  let reply=null;
+  if(/^[a-h][1-8][a-h][1-8]/.test(a.best||'')){const c=new Chess(fa);reply=uciMove(c,a.best);if(reply){reply.fb=fa;reply.fa=c.fen();reply.check=c.in_check()}}
+  return {level,reply,why:level==='bad'?tryWhy(col,p,reply,gap,mine):''};
+}
+function tryWhy(col,p,reply,gap,mine){
+  if(gap>=TRY_BAD){
+    const t={g:{col,plies:reply?[p,reply]:[p]},i:0,best:null};classify(t);
+    // Only name a hanging piece when it is the one their answer on the board really takes.
+    if(t.theme==='mate'||t.theme==='fork'||(t.theme==='hang'&&reply&&t.hang.sq===reply.to&&t.hang.from===reply.from))return lessonWords(t);
+  }
+  return mine>=50?'You’re still fine after this, but there is a clearly stronger move here.':'After this your position is clearly worse than it had to be.';
+}
+// Plays a tried move and their answer on the board and leaves the result there.
+function showTry(fen,mv,fa,reply,alive,done){
+  const mine=[mv.from,mv.to,'bad'];
+  board.animate(fen,mv,fa,{ar:[mine]},()=>{
+    if(!reply){done();return}
+    setTimeout(()=>{if(alive())board.animate(fa,reply,reply.fa,{ar:[mine,[reply.from,reply.to,'rep']]},done)},600);
+  });
+}
+
 /* ================= mistake review ================= */
 let R=null;
+const CLUE={
+  hang:'Check every piece of yours: which one can they take, and what is guarding it?',
+  fork:'Look at where their pieces can jump next. Is there a square from which they hit two of yours at once?',
+  mate:'Think about your king first. Which of their pieces can reach the squares around it?',
+  missed:'You have something strong here. Go through your checks first, then your captures.',
+  slip:'There is no quick win here. Which of your pieces is doing the least, or which weak spot needs guarding?'};
+const nextMistake=()=>{if(R.i<R.list.length-1)openReview(R.i+1);else goBack()};
+const tryAlive=cur=>!!R&&R.cur===cur;
+function tryMeta(m){return `<span class="chip ${m.kind}">${m.kind}</span><span class="chip">${esc(LESSONS[m.theme].short)}</span>${isRev(m)?'<span class="chip">\u2713 Reviewed</span>':''}<span class="mut small">${R.i+1}/${R.list.length} · vs ${esc(opp(m.g))} · ${esc(m.g.date)}</span>`}
+function trySteps(){
+  setTimeout(()=>$('stepsBar').querySelectorAll('[data-s]').forEach(b=>b.onclick=()=>showStep(+b.dataset.s)),0);
+  return R.steps.map((x,j)=>`<button data-s="${j}" class="${j===R.step?'on':''}"><i style="background:${x.c}"></i>${j+1}. ${x.n}</button>`).join('');
+}
+function openTry(s){
+  const m=R.list[R.i],p=m.g.plies[m.i];
+  const cur=R.cur={m,p,c:new Chess(p.fb),hl:s.last?[s.last.from,s.last.to]:[],sel:null,busy:false,shown:false,done:false,hints:0,tries:0};
+  board.onTap=tryTap;tryReset(s.txt);
+  if(!m.best)tryBest(cur).catch(()=>{});
+}
+// The best move may still be unknown; once found, the later steps need rebuilding too.
+async function tryBest(cur){
+  if(cur.m.best)return cur.m.best;
+  const b=await ensureBest(cur.m);if(tryAlive(cur))R.steps=mistakeSteps(cur.m);return b;
+}
+function trySay(txt,again){
+  const cur=R.cur;
+  setInfo(tryMeta(cur.m),trySteps(),txt,[...(again?[{t:'↩ Try again',pri:true,fn:()=>tryReset('Try another move.')}]:[]),
+    {t:'Hint',fn:tryHint},{t:'Show me',fn:()=>showStep(1)},...(R.i>0?[{t:'◀ Back',fn:()=>openReview(R.i-1)}]:[])]);
+}
+function tryReset(txt){
+  const cur=R.cur;cur.sel=null;cur.busy=false;cur.shown=false;board.tok++;board.draw(cur.p.fb,{hl:cur.hl});trySay(txt);
+}
+function trySelect(sq,ar){
+  const cur=R.cur;cur.sel=sq;board.draw(cur.p.fb,{hl:cur.hl,sel:sq,ar,dots:cur.c.moves({square:sq,verbose:true}).map(x=>x.to)});
+}
+function tryTap(sq){
+  const cur=R&&R.cur;if(!cur||cur.done||cur.busy)return;
+  if(cur.shown){tryReset('Try another move.');return}
+  const {c,p,m}=cur,pc=c.get(sq);
+  if(pc&&pc.color===c.turn()&&sq!==cur.sel){trySelect(sq);return}
+  if(!cur.sel)return;
+  const from=cur.sel,b=m.best;cur.sel=null;
+  const isBest=!!b&&b.from+b.to===from+sq;
+  const mv=c.move({from,to:sq,promotion:isBest&&b.promotion||'q'});
+  if(!mv){board.draw(p.fb,{hl:cur.hl});return}
+  const fa=c.fen();c.undo();cur.busy=true;
+  if(isBest){tryWin(cur,mv,fa,true);return}
+  if(from+sq===p.from+p.to){
+    cur.tries++;
+    tryFail(cur,mv,p.fa,m.reply,'<span class="no">That’s the move you played in the game.</span>',m.theme==='missed'?CLUE.missed:lessonWords(m));return;
+  }
+  board.animate(p.fb,mv,fa,{hl:[from,sq]});trySay('Checking your move…');
+  (async()=>{
+    let r=null;
+    try{const best=await tryBest(cur);r=await judgeTry(m.g.col,mv,fa,best?best.fa:p.fb)}catch(e){}
+    if(!tryAlive(cur))return;
+    if(!r){tryReset('Couldn’t start the engine to check that move. You can try again or tap Show me.');return}
+    if(r.level==='good'){const best=m.best;tryWin(cur,mv,fa,!!best&&best.from+best.to===from+sq);return}
+    cur.tries++;
+    if(r.level==='close'){cur.busy=false;cur.shown=true;board.draw(fa,{ar:[[from,sq,'good']]});
+      trySay('<b>Good idea.</b> This is close to the best, but there is an even stronger move. Can you find it?',true);return}
+    tryFail(cur,mv,fa,r.reply,'<span class="no">Not this one.</span>',r.why);
+  })();
+}
+function tryFail(cur,mv,fa,reply,head,why){
+  trySay(`${head} You ${moveWords(mv,'you')}.`+(reply?` Then they ${moveWords(reply,'they')}.`:'')+`<div class="lesson">${why}</div>`+(cur.tries>=2&&!cur.hints?'<p class="mut small" style="margin-top:8px">Stuck? Tap Hint.</p>':''),true);
+  const n=cur.tries,live=()=>tryAlive(cur)&&cur.busy&&cur.tries===n;
+  showTry(cur.p.fb,mv,fa,reply,live,()=>{if(live()){cur.busy=false;cur.shown=true}});
+}
+function tryWin(cur,mv,fa,isBest){
+  const m=cur.m,b=m.best;cur.done=true;board.onTap=null;markRev(m);
+  board.animate(cur.p.fb,mv,fa,{ar:[[mv.from,mv.to,'good']],hl:[mv.from,mv.to]});
+  const head=cur.tries||cur.hints?'✓ Found it.':'✓ Right first time!';
+  mv.fa=fa;
+  setInfo(tryMeta(m),trySteps(),`<span class="ok">${head}</span> You ${moveWords(mv,'you')}.`+
+    `<div class="lesson">${whyBetter({g:m.g,i:m.i,theme:m.theme,reply:m.reply,best:mv})}</div>`+
+    (!isBest&&b?`<p style="margin-top:10px">Another strong choice: you could have ${moveWords(b,'you')}.</p>`:'')+
+    `<div class="lesson"><b>Habit:</b> ${LESSONS[m.theme].habit}</div>`,
+    [{t:R.i===R.list.length-1?'Done ✓':'Next mistake ▶',pri:true,fn:nextMistake},
+     {t:'See how it goes on',fn:()=>showStep(R.steps.length-1)},{t:'What I played',fn:()=>showStep(1)}]);
+}
+// Three hints, each one telling a little more: what to look for, which piece, which square.
+async function tryHint(){
+  const cur=R.cur;if(cur.done||cur.busy)return;
+  if(cur.shown)tryReset('');
+  if(!cur.hints){cur.hints=1;trySay(`<b>Hint 1 of 3:</b> ${CLUE[cur.m.theme]}`);return}
+  let b=cur.m.best;
+  if(!b){
+    cur.busy=true;trySay('Asking the engine…');let failed=false;
+    try{b=await tryBest(cur)}catch(e){failed=true}
+    if(!tryAlive(cur))return;
+    cur.busy=false;
+    if(!b){trySay(failed?'Couldn’t start the engine to get a hint.':'The engine thinks there was no clearly better move here. Tap Show me to see what happened.');return}
+  }
+  cur.hints=Math.min(3,cur.hints+1);
+  trySelect(b.from,cur.hints===3?[[b.from,b.to,'good']]:[]);
+  trySay(`<b>Hint ${cur.hints} of 3:</b> move your ${NAME[b.piece]} on <b>${b.from}</b>${cur.hints===3?` to <b>${b.to}</b>. Play it on the board`:''}.`);
+}
 function startReview(list,i,title){stopPlay();R={list,i,step:0,steps:[]};push('play',title);openReview(i)}
 function firstNew(list){const k=list.findIndex(m=>!isRev(m));return k<0?0:k}
 function openReview(i){
@@ -601,8 +730,10 @@ function openReview(i){
 }
 function showStep(k){
   const m=R.list[R.i];R.step=Math.max(0,Math.min(R.steps.length-1,k));const s=R.steps[R.step];
+  R.cur=null;board.onTap=null;lineTok++;
+  if(s.try){openTry(s);return}
   const lastStep=R.step===R.steps.length-1,lastM=R.i===R.list.length-1;
-  const wasRev=isRev(m);if(lastStep)markRev(m);lineTok++;
+  const wasRev=isRev(m);if(lastStep)markRev(m);
   let txt=s.txt,line=null;
   if(s.wait){const st=R.step,ri=R.i,rr=R;
     ensureBest(m).then(b=>{if(R!==rr||R.i!==ri)return;R.steps=mistakeSteps(m);
@@ -651,6 +782,7 @@ function repAsk(say){
 function repTap(sq){
   const cur=Q&&Q.cur;if(!cur||cur.done||cur.busy)return;
   const c=cur.c,e=cur.e,pc=c.get(sq);
+  if(cur.shown){cur.shown=false;board.draw(e.fen);return}
   if(pc&&pc.color===c.turn()&&sq!==cur.sel){cur.sel=sq;board.draw(e.fen,{sel:sq,dots:c.moves({square:sq,verbose:true}).map(x=>x.to)});return}
   if(!cur.sel)return;
   const from=cur.sel;cur.sel=null;
@@ -662,28 +794,32 @@ function repTap(sq){
     repAsk('<span class="no">That’s the move you played in those games.</span> It’s the mistake. Try something else.');return;
   }
   if(e.best&&from+sq===e.best.from+e.best.to){board.animate(e.fen,mv,fa,{ar:[[from,sq,'good']]});repSolve(true);return}
-  // Another move: ask the engine whether it is just as good.
+  // Another move: ask the engine whether it is just as good, and if not, show what they would answer.
   cur.busy=true;board.animate(e.fen,mv,fa,{hl:[from,sq]});repAsk('Checking your move…');
   (async()=>{
-    let good=false;
-    try{await repBestEngine(e);const sg=e.col==='w'?1:-1,[a,b]=await Promise.all([evalFen(fa,700),evalFen(e.best?e.best.fa:fa,700)]);
-      good=winPct(sg*a.ev)>=winPct(sg*b.ev)-5}catch(_){}
+    let r=null;
+    try{await repBestEngine(e);r=await judgeTry(e.col,mv,fa,e.best?e.best.fa:e.fen)}catch(_){}
     if(!Q||Q.cur!==cur)return;
-    if(good){repSolve(true,mv);return}
+    if(!r){cur.busy=false;board.draw(e.fen);repAsk('Couldn’t start the engine to check that move. Try again.');return}
+    if(r.level==='good'){repSolve(true,mv);return}
     cur.tries++;
-    setTimeout(()=>{if(Q&&Q.cur===cur){board.draw(e.fen);cur.busy=false}},500);
-    repAsk('<span class="no">Not good enough here.</span> Try again, or tap Hint.');
+    const reply=r.level==='bad'?r.reply:null;
+    repAsk(r.level==='close'?'<b>Good idea.</b> This is close to the best, but there is an even stronger move. Tap the board to try again.'
+      :`<span class="no">Not this one.</span> You ${moveWords(mv,'you')}.${reply?` Then they ${moveWords(reply,'they')}.`:''}<div class="lesson">${r.why}</div><p class="mut small" style="margin-top:8px">Tap the board to try again.</p>`);
+    const shown=()=>{if(Q&&Q.cur===cur){cur.busy=false;cur.shown=true}};
+    if(r.level==='close'){board.draw(fa,{ar:[[from,sq,'good']]});shown()}
+    else showTry(e.fen,mv,fa,reply,()=>Q&&Q.cur===cur,shown);
   })();
 }
 async function repHint(){
-  const cur=Q.cur;if(cur.done||cur.busy)return;cur.tries++;
+  const cur=Q.cur;if(cur.done||cur.busy)return;cur.tries++;cur.shown=false;
   let b=cur.e.best;if(!b){repAsk('Asking the engine…');try{b=await repBestEngine(cur.e)}catch(_){}}
   if(!b||!Q||Q.cur!==cur){if(Q&&Q.cur===cur)repAsk('Couldn’t get a hint right now.');return}
   cur.sel=b.from;board.draw(cur.e.fen,{sel:b.from,dots:cur.c.moves({square:b.from,verbose:true}).map(x=>x.to)});
   repAsk(`Hint: move your ${NAME[b.piece]}.`);
 }
 function repShowMine(){
-  const cur=Q.cur;if(cur.busy)return;const e=cur.e,h=e.hits[0],p=h.g.plies[h.i],r=h.g.plies[h.i+1],after=cur.done;
+  const cur=Q.cur;if(cur.busy)return;cur.shown=false;const e=cur.e,h=e.hits[0],p=h.g.plies[h.i],r=h.g.plies[h.i+1],after=cur.done;
   if(!after)cur.tries++;cur.busy=true;
   board.animate(p.fb,p,p.fa,{ar:[[p.from,p.to,'bad']]},()=>{
     if(!Q||Q.cur!==cur)return;
@@ -825,5 +961,5 @@ document.addEventListener('keydown',e=>{if(e.key==='Escape')goBack()});
   showTab('lessons');
   if(S.games.length)runEngine();
 })();
-window.__cc={S,parsePGN,findMistakes,rebuild,pickPuzzles};
+window.__cc={S,board,parsePGN,findMistakes,rebuild,pickPuzzles};
 })();
