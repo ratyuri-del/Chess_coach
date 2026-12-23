@@ -33,11 +33,16 @@ const LS = {get(k,d){try{const v=localStorage.getItem('cc.'+k);return v==null?d:
 const DB = {p:null,
   open(){return this.p||(this.p=new Promise((res,rej)=>{const r=indexedDB.open('chesscoach',1);r.onupgradeneeded=()=>r.result.createObjectStore('kv');r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error)}))},
   async get(k){try{const d=await this.open();return await new Promise(res=>{const q=d.transaction('kv').objectStore('kv').get(k);q.onsuccess=()=>res(q.result);q.onerror=()=>res(undefined)})}catch(e){return undefined}},
-  async set(k,v){try{const d=await this.open();await new Promise(res=>{const t=d.transaction('kv','readwrite');t.objectStore('kv').put(v,k);t.oncomplete=res;t.onerror=res})}catch(e){}}};
+  async tx(fn){try{const d=await this.open();return await new Promise(res=>{const t=d.transaction('kv','readwrite');fn(t.objectStore('kv'));t.oncomplete=()=>res(true);t.onerror=t.onabort=()=>res(false)})}catch(e){return false}},
+  set(k,v){return this.tx(o=>o.put(v,k))},
+  del(k){return this.tx(o=>o.delete(k))},
+  // Everything stored under keys that start with a prefix, as [key, value] pairs.
+  async all(prefix){const r=IDBKeyRange.bound(prefix,prefix+'\uffff');try{const d=await this.open();return await new Promise(res=>{const o=d.transaction('kv').objectStore('kv'),k=o.getAllKeys(r),v=o.getAll(r);v.onsuccess=()=>res(k.result.map((x,i)=>[x,v.result[i]]));v.onerror=()=>res([])})}catch(e){return []}},
+  delAll(prefix){return this.tx(o=>o.delete(IDBKeyRange.bound(prefix,prefix+'\uffff')))}};
 
-const S = {user:LS.get('user','Crasher1984'), max:LS.get('max',300), rating:LS.get('rating',null), prating:LS.get('prating',null),
-  puz:LS.get('puz',{solved:{},stats:{}}), rev:LS.get('rev',{}), lines:LS.get('lines',{}), bestU:LS.get('bestU',{}), lastSync:LS.get('lastSync',null), repPrac:LS.get('repPrac',{}), repeats:[], fullMax:LS.get('fullMax',0), games:[], mistakes:[], evals:{}, part:{}, puzzles:null,
-  engine:{busy:false,failed:false}, sync:{busy:false,msg:''}};
+const S = {user:LS.get('user','Crasher1984'), max:LS.get('maxGames',0), rating:LS.get('rating',null), prating:LS.get('prating',null),
+  puz:LS.get('puz',{solved:{},stats:{}}), rev:LS.get('rev',{}), lines:LS.get('lines',{}), bestU:LS.get('bestU',{}), lastSync:LS.get('lastSync',null), repPrac:LS.get('repPrac',{}), repeats:[], hist:LS.get('hist',null), total:LS.get('total',0), games:[], mistakes:[], evals:{}, scan:new Map(), occ:new Map(), puzzles:null,
+  engine:{busy:false,failed:false,phase:'',done:0,todo:0,t0:0}, sync:{busy:false,msg:''}};
 
 /* ================= PGN + analysis ================= */
 const winPct = cp => {cp=Math.max(-1000,Math.min(1000,cp));return 50+50*(2/(1+Math.exp(-0.00368208*cp))-1)};
@@ -50,9 +55,33 @@ async function parsePGNAsync(text,onProg){
   }
   return out;
 }
-// Only the parsed game itself is stored; mistakes (ms) point back at the game and are rebuilt on load.
-const saveParsed=games=>DB.set('parsed',JSON.stringify({v:3,games},(k,v)=>k==='ms'||k==='engine'?undefined:v));
-const gameTime=g=>{const d=(g.h.UTCDate||'').replace(/\./g,'-'),t=g.h.UTCTime||'00:00:00';const x=Date.parse(`${d}T${t}Z`);return isNaN(x)?0:x};
+/* Games are stored in packs ("gm:..." keys), one text line per move, so thousands of games stay small and a new
+   download only adds a pack. Mistakes and engine results are not stored with the game. */
+function packGame(g){
+  return {id:g.id,white:g.white,black:g.black,date:g.date,url:g.url,hasEval:g.hasEval,h:g.h,start:g.plies[0].fb,
+    p:g.plies.map(p=>[p.san,p.from+p.to,p.piece,p.captured||'',p.flags||'',p.promotion||'',p.check?1:'',g.hasEval&&p.ev!=null?p.ev:'',p.bestSan||'',(p.varSan||[]).join(' ').replace(/\|/g,''),p.fa].join('|')).join('\n')};
+}
+function unpackGame(r){
+  let fb=r.start;
+  const plies=r.p.split('\n').map(l=>{const a=l.split('|'),p={san:a[0],from:a[1].slice(0,2),to:a[1].slice(2,4),piece:a[2],captured:a[3]||undefined,color:fb.split(' ',2)[1],flags:a[4],promotion:a[5]||undefined,fb,fa:a[10],ev:a[7]===''?null:+a[7],check:a[6]==='1'};
+    if(a[8])p.bestSan=a[8];if(a[9])p.varSan=a[9].split(' ');fb=p.fa;return p});
+  return {h:r.h,plies,hasEval:r.hasEval,id:r.id,white:r.white,black:r.black,date:r.date,url:r.url};
+}
+let packN=0;
+async function saveGames(games){
+  for(let i=0;i<games.length;i+=150)if(!await DB.set(`gm:${Date.now()}:${++packN}`,games.slice(i,i+150).map(packGame)))return false;
+  return true;
+}
+async function loadGames(onProg){
+  const seen=new Set(),out=[],packs=(await DB.all('gm:')).flatMap(x=>x[1]);let t0=Date.now();
+  for(let i=0;i<packs.length;i++){
+    if(!seen.has(packs[i].id)){seen.add(packs[i].id);out.push(unpackGame(packs[i]))}
+    if(Date.now()-t0>60){onProg(i+1,packs.length);await new Promise(r=>setTimeout(r,0));t0=Date.now()}
+  }
+  return sortGames(out);
+}
+const sortGames=a=>a.sort((x,y)=>gameTime(y)-gameTime(x));
+const gameTime=g=>{if(g.tm!=null)return g.tm;const d=(g.h.UTCDate||'').replace(/\./g,'-'),t=g.h.UTCTime||'00:00:00';const x=Date.parse(`${d}T${t}Z`);return g.tm=isNaN(x)?0:x};
 function loadingView(msg){$('v-lessons').innerHTML=`<div class="empty"><div class="spinner"></div><p style="margin-top:14px">${esc(msg)}</p></div>`}
 function parsePGN(text){
   return String(text).replace(/\r/g,'').split(/\n(?=\[Event )/).map(s=>s.trim()).filter(s=>s.startsWith('[')).map(parseGame).filter(g=>g&&g.plies.length);
@@ -81,7 +110,7 @@ function parseGame(t){
   const last=plies[plies.length-1];
   if(last&&last.ev==null&&hasEval){if(c.in_checkmate())last.ev=last.color==='w'?10000:-10000;else if(c.in_draw())last.ev=0}
   const id=(h.Site||'').split('/').pop()||(h.White+h.Black+h.UTCDate+h.UTCTime);
-  return {h,plies,hasEval,id,white:h.White||'?',black:h.Black||'?',date:(h.UTCDate||h.Date||'').replace(/\./g,'-'),url:h.Site&&/^https:\/\/lichess\.org\//.test(h.Site)?h.Site:null};
+  return {h,plies,hasEval,id,white:h.White||'?',black:h.Black||'?',date:(h.UTCDate||h.Date||'').replace(/\./g,'-'),url:h.Site&&/^https:\/\/lichess\.org\//.test(h.Site)?'https://lichess.org/'+id:null};
 }
 function myColor(g,me){me=me.toLowerCase();return g.white.toLowerCase()===me?'w':g.black.toLowerCase()===me?'b':null}
 function bestMove(p){
@@ -138,39 +167,99 @@ function applyEvals(g){
   for(const k in e.b)if(g.plies[k])g.plies[k].bestUci=e.b[k];
   g.engine=true;
 }
-function rebuild(){
-  S.mistakes=[];
-  for(const g of S.games){g.col=myColor(g,S.user);g.ms=findMistakes(g);S.mistakes.push(...g.ms)}
-  S.repeats=findRepeats();
+function collect(){S.mistakes=[];for(const g of S.games)if(g.ms)S.mistakes.push(...g.ms)}
+async function rebuild(onProg){
+  let t0=Date.now();
+  for(let i=0;i<S.games.length;i++){
+    const g=S.games[i];g.col=myColor(g,S.user);g.ms=findMistakes(g);
+    if(Date.now()-t0>60){if(onProg)onProg(i+1,S.games.length);await new Promise(r=>setTimeout(r,0));t0=Date.now()}
+  }
+  collect();S.repeats=findRepeats();
 }
 const analysed=g=>g.hasEval||g.engine;
 const opp=g=>g.col==='w'?g.black:g.white;
 const oppElo=g=>g.col==='w'?g.h.BlackElo:g.h.WhiteElo;
-/* Repeated mistakes: the same position (pieces, side to move, castling rights) where you played the same
-   losing move in two or more different games. A smaller drop counts here than for a normal mistake,
-   because doing it again and again is what makes it worth fixing. */
-const REP_MIN=12;
+/* Repeated mistakes: the same losing move, played in two or more different games, in the same position or in one that
+   is almost the same. A smaller drop counts here than for a normal mistake, because doing it again and again is what
+   makes it worth fixing.
+   "Almost the same" means: same piece, same from and to squares, bad every time, and either at most NEAR_SURE squares
+   of the board differ, or at most NEAR_MAX differ and the opponent's best answer lands on the same square.
+   The engine is only sent positions with a neighbour within NEAR_SCAN, which keeps the search short. */
+const REP_MIN=12,NEAR_SURE=3,NEAR_SCAN=8,NEAR_MAX=12;
 const posKey=fen=>fen.split(' ').slice(0,3).join(' ');
-function findRepeats(){
-  const map=new Map();
+const moveKey=p=>posKey(p.fb)+'|'+p.from+p.to+(p.promotion||'');
+function hash(str){let a=0xdeadbeef,b=0x41c6ce57;
+  for(let i=0;i<str.length;i++){const c=str.charCodeAt(i);a=Math.imul(a^c,2654435761);b=Math.imul(b^c,1597334677)}
+  a=Math.imul(a^(a>>>16),2246822507)^Math.imul(b^(b>>>13),3266489909);b=Math.imul(b^(b>>>16),2246822507)^Math.imul(a^(a>>>13),3266489909);
+  return (4294967296*(2097151&b)+(a>>>0)).toString(36)}
+const squares=fen=>fen.split(' ',1)[0].replace(/\//g,'').replace(/\d/g,d=>'.'.repeat(+d));
+function boardDiff(a,b,max){let n=0;for(let i=0;i<64;i++)if(a.charCodeAt(i)!==b.charCodeAt(i)&&++n>max)break;return n}
+const breathe=()=>new Promise(r=>setTimeout(r,0));
+/* Every position where you made the same move in another game too, in the same or almost the same position.
+   Needs no engine, so the engine only has to look at these instead of at every move of every game. */
+async function findOccurrences(){
+  const occ=new Map(),groups=new Map();let t0=Date.now();
+  const rest=async()=>{if(Date.now()-t0>40){await breathe();t0=Date.now()}};
   for(const g of S.games){
-    if(!g.col||!analysed(g))continue;
-    const sg=g.col==='w'?1:-1;
+    if(!g.col)continue;
     g.plies.forEach((p,i)=>{
       if(p.color!==g.col)return;
-      const b=i?g.plies[i-1].ev:20,a=p.ev;if(b==null||a==null)return;
-      const wa=winPct(sg*a),d=winPct(sg*b)-wa;if(d<REP_MIN||wa>=90)return;
-      const k=posKey(p.fb)+'|'+p.from+p.to+(p.promotion||'');
-      let e=map.get(k);if(!e)map.set(k,e={key:k,fen:p.fb,col:g.col,hits:[]});
-      if(!e.hits.some(h=>h.g.id===g.id))e.hits.push({g,i,drop:d});
+      const k=p.k||(p.k=hash(moveKey(p)));let e=occ.get(k);
+      if(!e){occ.set(k,e={k,p,i,col:g.col,hits:[],near:0});const mk=p.color+p.piece+p.from+p.to+(p.promotion||'');let a=groups.get(mk);if(!a)groups.set(mk,a=[]);a.push(e)}
+      if(!e.hits.length||e.hits[e.hits.length-1].g!==g)e.hits.push({g,i});
     });
+    await rest();
   }
-  const out=[...map.values()].filter(e=>e.hits.length>=2);
-  for(const e of out){
-    e.hits.sort((a,b)=>gameTime(b.g)-gameTime(a.g));
-    const h=e.hits[0];e.mv=h.g.plies[h.i];e.move=Math.floor(h.i/2)+1;
-    e.drop=e.hits.reduce((s,x)=>s+x.drop,0)/e.hits.length;
-    e.lost=e.hits.filter(x=>{const r=x.g.h.Result;return (r==='1-0'&&x.g.col==='b')||(r==='0-1'&&x.g.col==='w')}).length;
+  for(const a of groups.values()){
+    if(a.length<2)continue;
+    const sq=a.map(e=>squares(e.p.fb));
+    for(let x=0;x<a.length;x++){
+      for(let y=x+1;y<a.length;y++)if((a[x].near<5||a[y].near<5)&&a[x].hits[0].g!==a[y].hits[0].g&&boardDiff(sq[x],sq[y],NEAR_SCAN)<=NEAR_SCAN){a[x].near++;a[y].near++}
+      if(x%16===0)await rest();
+    }
+  }
+  for(const [k,e] of occ)if(e.hits.length<2&&!e.near)occ.delete(k);
+  S.occ=occ;
+}
+const dropOf=(col,b,a)=>{const sg=col==='w'?1:-1,wa=winPct(sg*a);return {d:winPct(sg*b)-wa,wa}};
+const isBad=(col,b,a,min)=>{const x=dropOf(col,b,a);return x.d>=min&&x.wa<90};
+// What is already known about a repeated position: 0 = the move was fine, [before, after, best, answer] = it was bad.
+function verdict(e){
+  const r=S.scan.get(e.k);if(r!==undefined)return r;
+  for(const {g,i} of e.hits)if(analysed(g)){
+    const b=i?g.plies[i-1].ev:20,a=g.plies[i].ev;
+    if(b!=null&&a!=null)return isBad(e.col,b,a,REP_MIN)?[b,a,'','']:0;
+  }
+}
+function findRepeats(){
+  const groups=new Map();
+  for(const e of S.occ.values()){
+    const r=verdict(e);if(!r||!isBad(e.col,r[0],r[1],REP_MIN))continue;
+    const p=e.p,mk=p.color+p.piece+p.from+p.to+(p.promotion||'');
+    let a=groups.get(mk);if(!a)groups.set(mk,a=[]);
+    a.push({e,r,sq:squares(p.fb),d:dropOf(e.col,r[0],r[1]).d});
+  }
+  const out=[];
+  for(const a of groups.values()){
+    // The position you had most often leads; the ones close to it join it.
+    a.sort((x,y)=>y.e.hits.length-x.e.hits.length||y.e.near-x.e.near||gameTime(y.e.hits[0].g)-gameTime(x.e.hits[0].g));
+    const used=new Set();
+    for(const L of a){
+      if(used.has(L))continue;used.add(L);
+      const mem=[L];
+      for(const o of a){if(used.has(o))continue;const n=boardDiff(L.sq,o.sq,NEAR_MAX);
+        if(n<=NEAR_SURE||(n<=NEAR_MAX&&L.r[3]&&L.r[3].slice(2,4)===o.r[3].slice(2,4))){used.add(o);mem.push(o)}}
+      const hits=[],seen=new Set();
+      for(const o of mem)for(const h of o.e.hits)if(!seen.has(h.g.id)){seen.add(h.g.id);hits.push({g:h.g,i:h.i,drop:o.d,exact:o.sq===L.sq})}
+      if(hits.length<2)continue;
+      hits.sort((x,y)=>y.exact-x.exact||gameTime(y.g)-gameTime(x.g));
+      const p=hits[0].g.plies[hits[0].i],r={key:moveKey(p),keys:mem.map(o=>moveKey(o.e.p)),fen:p.fb,col:L.e.col,hits,mv:p,move:Math.floor(hits[0].i/2)+1,exact:hits.filter(h=>h.exact).length};
+      if(L.r[2]){const bm=bestMove({fb:p.fb,san:p.san,bestUci:L.r[2]});if(bm)r.best=bm}
+      r.last=hits.map(h=>h.g.date).sort().pop();
+      r.drop=hits.reduce((s,x)=>s+x.drop,0)/hits.length;
+      r.lost=hits.filter(x=>{const q=x.g.h.Result;return (q==='1-0'&&x.g.col==='b')||(q==='0-1'&&x.g.col==='w')}).length;
+      out.push(r);
+    }
   }
   return out.sort((a,b)=>b.hits.length-a.hits.length||b.drop-a.drop);
 }
@@ -178,7 +267,7 @@ function findRepeats(){
 function repBest(e){
   if(e.best!==undefined)return e.best;
   e.best=null;
-  for(const h of e.hits){const bm=bestMove(h.g.plies[h.i]);if(bm){e.best=bm;break}}
+  for(const h of e.hits){if(!h.exact)continue;const bm=bestMove(h.g.plies[h.i]);if(bm){e.best=bm;break}}
   return e.best;
 }
 async function repBestEngine(e){
@@ -323,13 +412,30 @@ let toastT;function toast(msg){const t=$('toast');t.textContent=msg;t.hidden=fal
 function engineBanner(){
   const mine=S.games.filter(g=>g.col),done=mine.filter(analysed).length,todo=mine.length-done;
   if(S.sync.busy)return `<div class="banner">${esc(S.sync.msg)}</div>`;
-  if(S.engine.busy)return `<div class="banner">The engine is checking games that haven’t been checked yet: ${done} of ${mine.length} games done, ${todo} to go. Checked games are saved and never checked again. Lessons update as it goes.<div class="prog"><span style="width:${mine.length?done/mine.length*100:0}%"></span></div></div>`;
+  if(S.engine.busy)return `<div class="banner"><span id="engTxt">${engineText()}</span><div class="prog"><span id="engBar" style="width:${enginePct()}%"></span></div>
+    ${'wakeLock' in navigator?`<button class="link" data-wake>${wake.on?'✓ Screen stays on while checking':'Keep the screen on while checking'}</button>`:''}</div>`;
   if(S.engine.failed&&todo)return `<div class="banner">${todo} games have no analysis and the engine couldn’t start. On Lichess you can press "Request a computer analysis" on a game, then download again.</div>`;
   return '';
 }
+const enginePct=()=>S.engine.todo?Math.round(S.engine.done/S.engine.todo*100):0;
+function engineText(){
+  const e=S.engine,el=(Date.now()-e.t0)/60000,left=e.done>20&&el>.3?Math.max(1,Math.round(el/(e.done-e.from)*(e.todo-e.done))):0;
+  const eta=left>0&&isFinite(left)?` About ${left>90?Math.round(left/60)+' hours':left+' minute'+(left===1?'':'s')} left with the app open.`:'';
+  if(e.phase==='prep')return 'Comparing your games with each other…';
+  if(e.phase==='scan')return `Looking for mistakes you repeat, across all ${S.games.length} games: ${enginePct()}% done.${eta} You can already practise the ones found.`;
+  return `Checking every game for other mistakes: ${e.done} of ${e.todo} games done.${eta} Finished work is saved and never repeated.`;
+}
+function engineTick(){const t=$('engTxt');if(t){t.textContent=engineText();$('engBar').style.width=enginePct()+'%'}}
+// Optional: keep the screen on while the engine works, because the phone pauses the app when it sleeps.
+const wake={on:false,lock:null,
+  async get(){if(!this.on||this.lock||!S.engine.busy||document.visibilityState!=='visible')return;
+    try{const l=this.lock=await navigator.wakeLock.request('screen');l.addEventListener('release',()=>{if(this.lock===l)this.lock=null})}catch(e){this.on=false;toast('This phone doesn’t allow it. You can set a longer screen timeout in the phone settings.')}},
+  drop(){if(this.lock)this.lock.release().catch(()=>{});this.lock=null}};
+document.addEventListener('visibilitychange',()=>wake.get());
+document.addEventListener('click',async e=>{if(!e.target.closest('[data-wake]'))return;wake.on=!wake.on;if(wake.on)await wake.get();else wake.drop();refreshVisible()});
 function syncForm(id){
   return `<label for="${id}">Your Lichess username</label><input id="${id}" value="${esc(S.user)}" autocapitalize="off" autocomplete="off" spellcheck="false">
-  <div style="height:12px"></div><button class="btn pri wide" data-sync="${id}" ${S.sync.busy?'disabled':''}>${S.games.length?'Download my latest games':'Download my games'}</button>
+  <div style="height:12px"></div><button class="btn pri wide" data-sync="${id}" ${S.sync.busy?'disabled':''}>${!S.games.length?'Download my games':histDone()?'Download my latest games':'Download the rest of my games'}</button>
   <p class="mut small syncmsg" style="margin-top:8px">${esc(S.sync.msg)}</p>`;
 }
 document.addEventListener('click',e=>{const b=e.target.closest('[data-sync]');if(b)syncGames($(b.dataset.sync).value.trim())});
@@ -346,25 +452,44 @@ function renderLessons(){
   v.innerHTML=engineBanner()+`<h2>Your lessons</h2><p class="mut small">From ${done} checked game${done===1?'':'s'} of ${mine.length}: ${S.mistakes.length} serious mistakes. Most frequent first.</p>`+repeatCard()+
     order.map((k,i)=>{const st=S.puz.stats[k]||{ok:0,n:0};return `<button class="card" data-l="${k}"><div class="spread"><div><h3>${i===0&&cnt[k]?'★ ':''}${esc(LESSONS[k].label)}</h3><span class="mut small">${cnt[k]} time${cnt[k]===1?'':'s'} in your games${nw[k]?` \u00b7 <b style="color:var(--acc2)">${nw[k]} new</b>`:''} \u00b7 puzzles ${st.ok}/${st.n}</span></div><span class="count">${cnt[k]}</span></div><div class="bar2"><span style="width:${cnt[k]/max*100}%"></span></div></button>`}).join('');
   v.querySelectorAll('[data-l]').forEach(b=>b.onclick=()=>{renderLesson(b.dataset.l);push('lesson',LESSONS[b.dataset.l].label,b.dataset.l)});
-  if($('repOpen'))$('repOpen').onclick=()=>{renderRepeats();push('repeat','Repeated mistakes')};
+  v.querySelectorAll('[data-r]').forEach(b=>{const e=S.repeats[+b.dataset.r];b.onclick=()=>startRepeat([e],0)});
+  if($('repGo'))$('repGo').onclick=()=>startRepeat(S.repeats.filter(e=>!repDone(e)).slice(0,10),0);
+  if($('repOpen'))$('repOpen').onclick=()=>{repShown=30;renderRepeats();push('repeat','Repeated mistakes')};
 }
-const repDone=e=>!!(S.repPrac[e.key]&&S.repPrac[e.key].ok);
+const repDone=e=>e.keys.some(k=>S.repPrac[k]&&S.repPrac[k].ok);
+const played=e=>`You ${moveWords(e.mv,'you')}`;
+const repCount=e=>e.exact===e.hits.length?'the same position every time':e.exact<2?'a very similar position each time':`${e.exact} in exactly this position, ${e.hits.length-e.exact} very similar`;
+function miniBoard(fen,orient,mv){
+  const xy=sq=>{const f=sq.charCodeAt(0)-97,r=+sq[1]-1;return orient==='b'?[7-f,r]:[f,7-r]};
+  let d='';for(let r=0;r<8;r++)for(let f=0;f<8;f++)if((r+f)%2)d+=`M${f} ${r}h1v1h-1z`;
+  let s=`<rect width="8" height="8" fill="var(--lt)"/><path d="${d}" fill="var(--dk)"/>`;
+  const q=squares(fen);for(let i=0;i<64;i++)if(q[i]!=='.'){const c=q[i].toLowerCase(),[x,y]=xy('abcdefgh'[i%8]+(8-(i>>3)));s+=`<image href="${PIECES[(q[i]===c?'b':'w')+c]}" x="${x}" y="${y}" width="1" height="1"/>`}
+  const [x1,y1]=xy(mv.from),[x2,y2]=xy(mv.to),dx=x2-x1,dy=y2-y1,L=Math.hypot(dx,dy)||1,ex=x2+.5-dx/L*.3,ey=y2+.5-dy/L*.3,ux=dx/L*.32,uy=dy/L*.32;
+  s+=`<path d="M${x1+.5} ${y1+.5}L${ex} ${ey}" stroke="var(--bad)" stroke-width=".2" stroke-linecap="round"/><path d="M${ex+ux} ${ey+uy}L${ex-uy} ${ey+ux}L${ex+uy} ${ey-ux}z" fill="var(--bad)"/>`;
+  return `<svg class="mini" viewBox="0 0 8 8" aria-hidden="true">${s}</svg>`;
+}
+function repItem(e,i){
+  return `<button class="card repi${repDone(e)?' done':''}" data-r="${i}">${miniBoard(e.fen,e.col,e.mv)}<div><h3>${e.hits.length} games${repDone(e)?' <span class="ok">✓</span>':''}</h3>
+    <div class="small">${played(e)}.</div><div class="mut small" style="margin-top:4px">${repCount(e)}${e.lost?` · lost ${e.lost}`:''} · last on ${esc(e.last)}</div></div></button>`;
+}
 function repeatCard(){
-  const n=S.repeats.length;if(!n)return '';
-  const times=S.repeats.reduce((s,e)=>s+e.hits.length,0),left=S.repeats.filter(e=>!repDone(e)).length;
-  return `<button class="card rep" id="repOpen"><div class="spread"><div><h3>🔁 Repeated mistakes</h3><span class="mut small">${n} spot${n===1?'':'s'} where you made the same bad move in different games (${times} times in all)${left?` · <b style="color:var(--acc2)">${left} to practise</b>`:' · all practised'}</span></div><span class="count">${n}</span></div></button><h3 style="margin:16px 0 8px">By theme</h3>`;
+  const L=S.repeats,n=L.length;if(!n)return '';
+  const todo=L.filter(e=>!repDone(e)),games=new Set(L.flatMap(e=>e.hits.map(h=>h.g.id))).size,top=(todo.length?todo:L).slice(0,3);
+  return `<div class="repbox"><h2>🔁 Mistakes you keep repeating</h2><p class="small">${n} bad move${n===1?'':'s'} you made again and again in the same or a very similar position, in ${games} games. Start here.</p>
+    ${todo.length?`<button class="btn pri wide" id="repGo">Practise ${todo.length===1?'it':`the top ${Math.min(10,todo.length)}`}</button>`:'<p class="ok">✓ All practised</p>'}
+    <div style="height:10px"></div>${top.map(e=>repItem(e,L.indexOf(e))).join('')}
+    ${n>top.length?`<button class="btn wide" id="repOpen">See all ${n}</button>`:''}</div><h3 style="margin:16px 0 8px">All mistakes by theme</h3>`;
 }
+let repShown=30;
 function renderRepeats(){
-  const v=$('v-repeat'),L=S.repeats;
+  const v=$('v-repeat'),L=S.repeats,todo=L.filter(e=>!repDone(e));
   if(!L.length){v.innerHTML='<div class="empty mut">No repeated mistakes found yet.</div>';return}
-  v.innerHTML=`<p class="mut small">Each one is a position you reached in several games and made the same bad move every time. Fix it once and it stops costing you games. Most frequent first.</p>
-  ${L.some(e=>!repDone(e))?`<button class="btn pri wide" id="repAll">Practise all ${L.filter(e=>!repDone(e)).length}</button><div style="height:12px"></div>`:''}`+
-  L.map((e,i)=>{const g=e.hits[0].g,pr=S.repPrac[e.key];
-    return `<button class="card${repDone(e)?' done':''}" data-r="${i}"><div class="spread"><div><h3>${e.hits.length} times · move ${e.move}</h3>
-    <div class="mut small">As ${e.col==='w'?'White':'Black'}${g.h.Opening?' · '+esc(g.h.Opening):''}</div>
-    <div class="small" style="margin-top:4px">${e.lost?`Lost ${e.lost} of these ${e.hits.length} games`:`${e.hits.length} games`}${pr&&pr.ok?' · <span class="ok">✓ practised</span>':''}</div></div><span class="count">${e.hits.length}×</span></div></button>`}).join('');
+  v.innerHTML=`<p class="mut small">The same bad move in the same or a very similar position, in different games. The red arrow is the move you played. Most frequent first.</p>
+  ${todo.length?`<button class="btn pri wide" id="repAll">Practise all ${todo.length}</button><div style="height:12px"></div>`:''}`+
+  L.slice(0,repShown).map(repItem).join('')+(L.length>repShown?`<button class="btn wide" id="repMore">Show more</button>`:'');
   v.querySelectorAll('[data-r]').forEach(b=>b.onclick=()=>startRepeat(L,+b.dataset.r));
-  if($('repAll'))$('repAll').onclick=()=>startRepeat(L.filter(e=>!repDone(e)),0);
+  if($('repAll'))$('repAll').onclick=()=>startRepeat(todo,0);
+  if($('repMore'))$('repMore').onclick=()=>{repShown+=30;renderRepeats()};
 }
 function renderLesson(k){
   const L=LESSONS[k],ms=S.mistakes.filter(m=>m.theme===k),newN=ms.filter(m=>!isRev(m)).length,st=S.puz.stats[k]||{ok:0,n:0},v=$('v-lesson');
@@ -412,71 +537,104 @@ function renderPuzzles(){
 function renderSettings(){
   const v=$('v-settings');
   v.innerHTML=`<h2>Account</h2>${syncForm('sUser')}
-  <label for="sMax">How many recent games to download</label>
-  <select id="sMax">${[100,300,1000].map(n=>`<option value="${n}" ${n===S.max?'selected':''}>${n} games</option>`).join('')}</select>
-  <p class="mut small" style="margin-top:8px">${S.lastSync?'Last download: '+esc(new Date(S.lastSync).toLocaleString()):''}</p>
+  <label for="sMax">How many games to download</label>
+  <select id="sMax">${[0,1000,300].map(n=>`<option value="${n}" ${n===S.max?'selected':''}>${n?n+' games':'All of them'}</option>`).join('')}</select>
+  <p class="mut small" style="margin-top:8px">${S.games.length} games on this phone${S.total?` (Lichess counts ${S.total}, including other chess variants)`:''}. ${S.lastSync?'Last download: '+esc(new Date(S.lastSync).toLocaleString()):''}</p>
   <h2 style="margin-top:22px">Puzzles</h2><p>Your level: <b>${level()}</b>${S.rating?` (your Lichess rating was ${S.rating})`:''}.</p>
   <button class="btn" id="sReset">Reset puzzle progress</button>
   <h2 style="margin-top:22px">Engine</h2><p class="mut small">Games without Lichess analysis are checked on your phone with Stockfish. ${Object.keys(S.evals).length} games checked so far.</p>
   <button class="btn" id="sRe">Check all games again</button>
   <h2 style="margin-top:22px">Reviewed mistakes</h2><p class="mut small">${Object.keys(S.rev).length} mistakes marked as reviewed.</p><button class="btn" id="sRev">Clear reviewed marks</button>
   <h2 style="margin-top:22px">About</h2><p class="mut small">Chess Coach 1.1, made for Crasher1984. Games and puzzles come from Lichess.org (the puzzle database is free, CC0). Engine: Stockfish (GPL). Piece set: cburnett.</p>`;
-  $('sMax').onchange=e=>{S.max=+e.target.value;LS.set('max',S.max)};
+  $('sMax').onchange=e=>{S.max=+e.target.value;LS.set('maxGames',S.max)};
   $('sReset').onclick=()=>{if($('sReset').dataset.sure){S.puz={solved:{},stats:{}};S.prating=S.rating;LS.set('puz',S.puz);LS.set('prating',S.prating);toast('Puzzle progress reset');renderSettings()}else{$('sReset').dataset.sure=1;$('sReset').textContent='Tap again to confirm'}};
   $('sRev').onclick=()=>{if($('sRev').dataset.sure){S.rev={};LS.set('rev',S.rev);toast('Reviewed marks cleared');renderSettings()}else{$('sRev').dataset.sure=1;$('sRev').textContent='Tap again to confirm'}};
-  $('sRe').onclick=async()=>{S.evals={};S.part={};await DB.set('evals',{});await DB.set('evalsPart',{});for(const g of S.games){if(g.engine){g.engine=false;g.plies.forEach(p=>{p.ev=null;p.bestUci=null})}}rebuild();runEngine();toast('Checking all games again');renderSettings()};
+  $('sRe').onclick=async()=>{stopEngine();S.evals={};S.scan=new Map();scanBuf=null;await DB.del('evals');await DB.delAll('ev:');await DB.delAll('sc:');for(const g of S.games){if(g.engine){g.engine=false;g.plies.forEach(p=>{p.ev=null;p.bestUci=null})}}await rebuild();runEngine();toast('Checking all games again');renderSettings()};
 }
 const level=()=>Math.round(S.prating||S.rating||1200);
 
 /* ================= sync ================= */
+const BATCH=200;
+const histDone=()=>!!S.hist&&(S.hist.done||(S.max>0&&S.games.length>=S.max));
+// Start time of the oldest game in a download, counting every variant, so the next batch continues from there.
+function oldestTime(text){
+  let min=Infinity;
+  for(const m of text.matchAll(/^\[UTCDate "([\d.]+)"\]\s*\n\[UTCTime "([\d:]+)"\]/gm)){const x=Date.parse(m[1].replace(/\./g,'-')+'T'+m[2]+'Z');if(x<min)min=x}
+  return isFinite(min)?min:0;
+}
+// One request at a time, as Lichess asks. A dropped connection is retried; "too many requests" waits a minute.
+async function fetchPGN(user,query,onCount,say){
+  for(let tries=0;;tries++){
+    try{
+      const res=await fetch(`https://lichess.org/api/games/user/${encodeURIComponent(user)}?${query}&evals=true&literate=true&clocks=false&opening=true`,{headers:{Accept:'application/x-chess-pgn'}});
+      if(res.status===429){
+        if(tries>=4)throw new Error('Lichess says too many requests. Wait a few minutes and try again.');
+        say('Lichess asked for a short break. Continuing in a minute…');await new Promise(r=>setTimeout(r,61000));continue;
+      }
+      if(!res.ok)throw new Error(`Lichess answered with error ${res.status}.`);
+      if(!(res.body&&res.body.getReader))return await res.text();
+      const rd=res.body.getReader(),dec=new TextDecoder();let text='',n=0;
+      for(;;){const {done,value}=await rd.read();if(done)break;const ch=dec.decode(value,{stream:true});text+=ch;const k=(ch.match(/\[Event /g)||[]).length;if(k){n+=k;onCount(n)}}
+      return text+dec.decode();
+    }catch(e){
+      if(/^Lichess/.test(e.message)||tries>=2)throw e;
+      await new Promise(r=>setTimeout(r,3000*(tries+1)));
+    }
+  }
+}
 async function syncGames(user){
   if(S.sync.busy)return;
   if(!user){toast('Enter your Lichess username');return}
-  const changed=user.toLowerCase()!==S.user.toLowerCase();
+  const changed=user.toLowerCase()!==LS.get('owner',S.user).toLowerCase();
   S.user=user;LS.set('user',user);S.sync={busy:true,msg:'Connecting to Lichess…'};refreshVisible();
   const setMsg=m=>{S.sync.msg=m;document.querySelectorAll('.syncmsg,.banner').forEach(el=>{if(el.classList.contains('syncmsg')||S.sync.busy)el.textContent=m})};
   try{
     try{const u=await fetch(`https://lichess.org/api/user/${encodeURIComponent(user)}`,{headers:{Accept:'application/json'}});
       if(u.status===404)throw new Error(`Lichess has no user called "${user}".`);
-      if(u.ok){const j=await u.json(),pf=j.perfs||{};const r=(pf.puzzle&&pf.puzzle.games>20&&pf.puzzle.rating)||(pf.rapid&&pf.rapid.rating)||(pf.blitz&&pf.blitz.rating)||null;
+      if(u.ok){const j=await u.json(),pf=j.perfs||{};if(j.count&&j.count.all){S.total=j.count.all;LS.set('total',S.total)}const r=(pf.puzzle&&pf.puzzle.games>20&&pf.puzzle.rating)||(pf.rapid&&pf.rapid.rating)||(pf.blitz&&pf.blitz.rating)||null;
         if(r){S.rating=r;LS.set('rating',r);if(!S.prating||changed){S.prating=r;LS.set('prating',r)}}}
     }catch(e){if(/no user/.test(e.message))throw e}
-    // Same user and no bigger download limit than before: ask Lichess only for games newer than the newest one we have.
-    const latest=Math.max(0,...S.games.map(gameTime));
-    const inc=!changed&&S.games.length>0&&latest>0&&S.max<=S.fullMax;
-    const res=await fetch(`https://lichess.org/api/games/user/${encodeURIComponent(user)}?max=${S.max}${inc?`&since=${latest+1000}`:''}&evals=true&literate=true&clocks=false&opening=true`,{headers:{Accept:'application/x-chess-pgn'}});
-    if(res.status===429)throw new Error('Lichess says too many requests. Wait a minute and try again.');
-    if(!res.ok)throw new Error(`Lichess answered with error ${res.status}.`);
-    let text='';
-    if(res.body&&res.body.getReader){const rd=res.body.getReader(),dec=new TextDecoder();let n=0;
-      for(;;){const {done,value}=await rd.read();if(done)break;const ch=dec.decode(value,{stream:true});text+=ch;const k=(ch.match(/\[Event /g)||[]).length;if(k){n+=k;setMsg(`Downloading… ${n} games`)}}
-      text+=dec.decode();
-    }else text=await res.text();
-    setMsg('Reading your games…');
-    const fresh=await parsePGNAsync(text,(i,n)=>setMsg(`Reading your games… ${i} of ${n}`));
-    let games,added;
-    if(inc){
-      const have=new Set(S.games.map(g=>g.id)),nw=fresh.filter(g=>!have.has(g.id));added=nw.length;
-      games=nw.concat(S.games).slice(0,S.max);
-      if(added){const old=await DB.get('pgn');await DB.set('pgn',text+(old?'\n\n'+old:''))}
-    }else{
-      if(!fresh.length)throw new Error('No standard chess games found for this user.');
-      games=fresh;added=fresh.length;await DB.set('pgn',text);
-      S.fullMax=S.max;LS.set('fullMax',S.max);
+    const have=new Set(changed?[]:S.games.map(g=>g.id));let added=0,fresh=changed||!S.games.length;
+    if(fresh){S.hist={until:0,done:false}}
+    else if(!S.hist)S.hist={until:Math.min(...S.games.map(gameTime))||0,done:false};
+    // Adds a downloaded batch to the games on the phone and saves it at once, so an interrupted download loses nothing.
+    const take=async text=>{
+      const nw=(await parsePGNAsync(text)).filter(g=>!have.has(g.id));
+      if(fresh&&nw.length){stopEngine();await DB.delAll('gm:');S.games=[];S.occ=new Map();S.repeats=[];fresh=false;LS.set('owner',user)}
+      if(nw.length&&!await saveGames(nw))throw new Error('The phone has no free space left for more games.');
+      for(const g of nw){have.add(g.id);applyEvals(g);g.col=myColor(g,S.user);g.ms=findMistakes(g)}
+      S.games=sortGames(S.games.concat(nw));added+=nw.length;collect();
+    };
+    const count=t=>(t.match(/^\[Event /gm)||[]).length;
+    // 1. Games newer than the newest one on the phone.
+    if(!fresh){
+      setMsg('Looking for new games…');
+      const t=await fetchPGN(user,`since=${Math.max(...S.games.map(gameTime))+1000}`,n=>setMsg(`Downloading new games… ${n}`),setMsg);
+      if(count(t))await take(t);
     }
-    for(const g of games){delete g.ms;delete g.engine}
-    await saveParsed(games);
-    S.games=games;S.games.forEach(applyEvals);rebuild();
+    // 2. Older games, a batch at a time, back to the very first one (or to the limit chosen in Settings).
+    while(!S.hist.done&&(!S.max||S.games.length<S.max)){
+      const base=fresh?0:S.games.length,of=S.max?Math.min(S.max,S.total||S.max):S.total;
+      const show=n=>setMsg(`Downloading your full history… ${base+n}${of?` of about ${of}`:''} games. What’s here is already saved.`);show(0);
+      const t=await fetchPGN(user,`max=${BATCH}${S.hist.until?`&until=${S.hist.until-1}`:''}`,show,setMsg),n=count(t);
+      if(!n){if(fresh)throw new Error('No standard chess games found for this user.');S.hist.done=true}
+      else{
+        await take(t);
+        const oldest=oldestTime(t);
+        if(!oldest||(S.hist.until&&oldest>=S.hist.until))S.hist.done=true;else S.hist.until=oldest;
+      }
+      LS.set('hist',S.hist);
+    }
+    if(fresh)throw new Error('No standard chess games found for this user.');
     S.lastSync=Date.now();LS.set('lastSync',S.lastSync);
-    const mine=S.games.filter(g=>g.col),todo=mine.filter(g=>!analysed(g)).length;
-    S.sync={busy:false,msg:inc?(added?`Done: ${added} new game${added===1?'':'s'}. ${todo?`${todo} still to check.`:'All games checked.'}`:'No new games since your last download.')
-      :`Done: ${mine.length} games, ${mine.filter(g=>g.hasEval).length} with Lichess analysis.`};
+    S.repeats=findRepeats();
+    S.sync={busy:false,msg:added?`Done: ${added} new game${added===1?'':'s'}, ${S.games.length} in all.`:'No new games since your last download.'};
     toast(S.sync.msg);
-    if(!stack.length)showTab('lessons');
+    if(!stack.length)renderTab(tab);
     runEngine();
   }catch(e){
     S.sync={busy:false,msg:(e&&e.message&&!/fetch|network/i.test(e.message))?e.message:'Couldn’t reach Lichess. Check your internet connection and try again.'};
-    refreshVisible();toast(S.sync.msg);
+    refreshVisible();toast(S.sync.msg);if(S.games.length)runEngine();
   }
 }
 
@@ -495,54 +653,114 @@ async function getEngine(){
   throw new Error('no engine');
 }
 let engLock=Promise.resolve();
-function evalFen(fen,ms){
-  const job=()=>new Promise((res,rej)=>{let cp=0,mate=null,pv=[];const w=eng;if(!w){rej(new Error('no engine'));return}
-    const stuck=setTimeout(()=>{w.onmessage=null;rej(new Error('stuck'))},ms+15000);
+function ask(w,fen,go,limit){
+  return new Promise((res,rej)=>{let cp=0,mate=null,pv=[];if(!w){rej(new Error('no engine'));return}
+    const stuck=setTimeout(()=>{w.onmessage=null;rej(new Error('stuck'))},limit);
     w.onmessage=e=>{const l=String(e.data),m=l.match(/score (cp|mate) (-?\d+)/);
       if(m){if(m[1]==='cp'){cp=+m[2];mate=null}else mate=+m[2]}
       const q=l.match(/ pv (.+)$/);if(q)pv=q[1].trim().split(/\s+/);
       if(l.startsWith('bestmove')){clearTimeout(stuck);const s=fen.split(' ')[1]==='w'?1:-1,v=mate!=null?(mate>0?1:-1)*(10000-Math.abs(mate)*10):cp;res({ev:s*v,best:l.split(' ')[1],pv})}};
-    w.postMessage('position fen '+fen);w.postMessage('go movetime '+ms)});
-  const p=engLock.then(job);engLock=p.catch(()=>{});return p;
+    w.postMessage('position fen '+fen);w.postMessage('go '+go)});
 }
-// Checks only games that have no result yet. Results are saved per game (S.evals), and a game in progress
-// is saved every few moves (S.part), so closing the app never throws finished work away.
-async function runEngine(){
-  if(S.engine.busy)return;
-  const pending=()=>S.games.filter(g=>g.col&&!analysed(g)&&!S.evals[g.id]);
-  if(!pending().length)return;
-  S.engine={busy:true,failed:false};$('engineDot').hidden=false;refreshVisible();
-  const run=++engRun;let errors=0;
-  for(let g;(g=pending()[0]);){
-    if(run!==engRun)return;
-    try{
-      await getEngine();
-      const pt=S.part[g.id]&&S.part[g.id].n===g.plies.length?S.part[g.id]:{n:g.plies.length,ev:[],b:{},i:0};
-      let unsaved=0;
-      for(let i=pt.i;i<g.plies.length;i++){
-        if(run!==engRun)return;
-        const p=g.plies[i],c=new Chess(p.fa);
-        pt.ev[i]=c.in_checkmate()?(p.color==='w'?10000:-10000):c.game_over()?0:(await evalFen(p.fa,200)).ev;
-        if(p.color===g.col)pt.b[i]=(await evalFen(p.fb,200)).best;
-        pt.i=i+1;
-        if(++unsaved>=10){unsaved=0;S.part[g.id]=pt;DB.set('evalsPart',S.part)}
-      }
-      S.evals[g.id]={ev:pt.ev,b:pt.b};delete S.part[g.id];
-      await DB.set('evals',S.evals);DB.set('evalsPart',S.part);
-      errors=0;
-    }catch(e){
-      // Engine stalled or crashed: restart it and carry on from the last saved point.
-      try{if(eng)eng.terminate()}catch(_){}
-      eng=null;engLock=Promise.resolve();
-      if(++errors>=3){S.engine={busy:false,failed:true};$('engineDot').hidden=true;refreshVisible();return}
-      continue;
-    }
-    // A download may have replaced S.games meanwhile, so update the current copy of this game.
-    for(const x of S.games)if(x.id===g.id){applyEvals(x);x.ms=findMistakes(x)}
-    S.mistakes=[];S.games.forEach(x=>S.mistakes.push(...(x.ms||[])));S.repeats=findRepeats();
-    refreshVisible();
+function evalFen(fen,ms){
+  const p=engLock.then(()=>ask(eng,fen,'movetime '+ms,ms+15000));engLock=p.catch(()=>{});return p;
+}
+/* Background checking. It has its own engine workers, so the screens you use never wait for it.
+   Every position first gets a quick look; only moves that seem bad get a longer one.
+   1. Positions you reached in more than one game (S.occ), most frequent first: finds the repeated mistakes.
+   2. Then every game that has no analysis yet, newest first.
+   Results are saved as they come ("sc:" and "ev:" keys), so closing the app never throws finished work away. */
+const QUICK='depth 10 movetime 300',LONG='movetime 300';
+const quick=(w,fen)=>ask(w,fen,QUICK,15000),long=(w,fen)=>ask(w,fen,LONG,15000);
+let pool=[],scanBuf=null,evMemo=new Map(),shownAt=0;
+function stopEngine(){engRun++;for(const w of pool)w.terminate();pool=[];S.engine.busy=false;$('engineDot').hidden=true;wake.drop()}
+async function bgWorker(){
+  for(const f of ['engine/stockfish-19-lite-single.js','engine/stockfish-19-asm.js']){try{return await startWorker(f)}catch(e){}}
+  throw new Error('no engine');
+}
+async function flushScan(){const b=scanBuf;scanBuf=null;if(b)await DB.set(`sc:${Date.now()}:${++packN}`,b)}
+// Shows new results now and then, not on every one, so the list doesn't jump under your finger.
+function showProgress(force){
+  engineTick();
+  if(!force&&Date.now()-shownAt<15000)return;
+  shownAt=Date.now();collect();S.repeats=findRepeats();if(!stack.length&&tab!=='settings')renderTab(tab);
+}
+async function quickEv(w,fen){
+  const k=posKey(fen);let v=evMemo.get(k);
+  if(v===undefined){v=(await quick(w,fen)).ev;if(evMemo.size<60000)evMemo.set(k,v)}
+  return v;
+}
+async function checkRepeat(w,e){
+  const p=e.p,a=await quickEv(w,p.fa);
+  if(dropOf(e.col,a,a).wa<92&&isBad(e.col,await quickEv(w,p.fb),a,REP_MIN-4)){
+    const b2=await long(w,p.fb),a2=await long(w,p.fa);
+    // If the engine's own choice is the move you played, it was not a mistake.
+    if(b2.best!==p.from+p.to+(p.promotion||'')&&isBad(e.col,b2.ev,a2.ev,REP_MIN))return [b2.ev,a2.ev,b2.best,a2.best];
   }
-  S.engine.busy=false;$('engineDot').hidden=true;refreshVisible();
+  return 0;
+}
+async function checkGame(w,g,alive){
+  const ev=[],b={};
+  for(let i=0;i<g.plies.length;i++){if(!alive())return null;ev[i]=i<24?await quickEv(w,g.plies[i].fa):(await quick(w,g.plies[i].fa)).ev}
+  const last=g.plies[g.plies.length-1],c=new Chess(last.fa);if(!c.in_checkmate()&&c.game_over())ev[ev.length-1]=0;
+  for(let i=0;i<g.plies.length;i++){
+    const p=g.plies[i];if(p.color!==g.col||!isBad(g.col,i?ev[i-1]:20,ev[i],14))continue;
+    if(!alive())return null;
+    const x=await long(w,p.fb),y=await long(w,p.fa);if(i)ev[i-1]=x.ev;ev[i]=y.ev;b[i]=x.best;
+  }
+  return {ev,b};
+}
+async function runEngine(){
+  if(S.engine.busy){S.engine.again=true;return}
+  const run=++engRun,alive=()=>run===engRun;
+  S.engine={busy:true,failed:false,phase:'prep',done:0,from:0,todo:0,t0:Date.now(),again:false};refreshVisible();
+  await findOccurrences();if(!alive())return;
+  S.repeats=findRepeats();
+  // Work through a list with every worker at once. A worker that stalls is replaced and its item tried again.
+  let errors=0;
+  const work=async(list,fn)=>{
+    let n=0;
+    await Promise.all(pool.map(async(_,slot)=>{
+      for(let it;alive()&&!S.engine.again&&errors<3&&(it=list[n++]);)for(;;){
+        try{await fn(pool[slot],it);errors=0;break}
+        catch(e){if(!alive()||++errors>=3)return;try{pool[slot].terminate();pool[slot]=await bgWorker()}catch(_){errors=3;return}}
+      }
+    }));
+  };
+  const rank=e=>e.hits.length*10+e.near;
+  // A bad move known only from saved game analysis still goes to the engine once, to learn the opponent's answer.
+  const spots=[...S.occ.values()].filter(e=>{const v=verdict(e);return v===undefined||(v&&!S.scan.has(e.k))}).sort((a,b)=>rank(b)-rank(a)||a.i-b.i);
+  const games=S.games.filter(g=>g.col&&!analysed(g));
+  const finish=failed=>{for(const w of pool)w.terminate();pool=[];evMemo=new Map();const again=S.engine.again&&!failed;
+    S.engine={busy:false,failed,phase:'',done:0,todo:0,t0:0};$('engineDot').hidden=true;wake.drop();
+    collect();S.repeats=findRepeats();refreshVisible();if(again)runEngine()};
+  if(!spots.length&&!games.length){finish(false);return}
+  $('engineDot').hidden=false;
+  try{
+    const size=(navigator.hardwareConcurrency||4)>=6?2:1,w=[];
+    for(let i=0;i<size;i++)w.push(await bgWorker());
+    if(!alive()){w.forEach(x=>x.terminate());return}
+    pool=w;
+  }catch(e){if(alive())finish(true);return}
+  const all=S.occ.size;
+  Object.assign(S.engine,{phase:'scan',done:all-spots.length,from:all-spots.length,todo:all,t0:Date.now()});showProgress(true);
+  await work(spots,async(w,e)=>{
+    const r=await checkRepeat(w,e);if(!alive())return;
+    S.scan.set(e.k,r);scanBuf=scanBuf||{ok:[],bad:{}};if(r)scanBuf.bad[e.k]=r;else scanBuf.ok.push(e.k);
+    S.engine.done++;if(S.engine.done%50===0)await flushScan();
+    showProgress();
+  });
+  if(!alive())return;
+  await flushScan();if(errors>=3){finish(true);return}
+  if(S.engine.again){finish(false);return}
+  const mine=S.games.filter(g=>g.col).length;
+  Object.assign(S.engine,{phase:'games',done:mine-games.length,from:mine-games.length,todo:mine,t0:Date.now()});showProgress(true);
+  await work(games,async(w,g)=>{
+    const r=await checkGame(w,g,alive);if(!r||!alive())return;
+    S.evals[g.id]=r;await DB.set('ev:'+g.id,r);
+    applyEvals(g);g.ms=findMistakes(g);S.engine.done++;showProgress();
+  });
+  if(alive())finish(errors>=3);
 }
 
 /* ================= play view helpers ================= */
@@ -765,15 +983,15 @@ let Q=null;
 function startRepeat(list,i){stopPlay();Q={list,i};push('play','Repeated mistake');openRepeat()}
 function repMeta(e){return `<span class="chip Blunder">${e.hits.length} times</span><span class="chip">Move ${e.move}</span><span class="mut small">${Q.i+1}/${Q.list.length} · you play ${e.col==='w'?'White':'Black'}</span>`}
 function repGames(e){
-  return '<div style="margin-top:12px"><b>Your games from this position:</b><ul class="line">'+e.hits.map(h=>{const g=h.g,r=g.h.Result,won=(r==='1-0'&&g.col==='w')||(r==='0-1'&&g.col==='b'),dr=r==='1/2-1/2';
-    return `<li>vs ${esc(opp(g))} · ${esc(g.date)} · ${won?'won':dr?'draw':'lost'}${g.url?` · <a href="${g.url}${g.col==='b'?'/black':''}#${h.i+1}" target="_blank" rel="noopener">open ↗</a>`:''}</li>`}).join('')+'</ul></div>';
+  return '<div style="margin-top:12px"><b>Your games:</b><ul class="line">'+e.hits.map(h=>{const g=h.g,r=g.h.Result,won=(r==='1-0'&&g.col==='w')||(r==='0-1'&&g.col==='b'),dr=r==='1/2-1/2';
+    return `<li>vs ${esc(opp(g))} · ${esc(g.date)} · ${won?'won':dr?'draw':'lost'}${h.exact?'':' · very similar position'}${g.url?` · <a href="${g.url}${g.col==='b'?'/black':''}#${h.i+1}" target="_blank" rel="noopener">open ↗</a>`:''}</li>`}).join('')+'</ul></div>';
 }
 function openRepeat(){
   const e=Q.list[Q.i],c=new Chess(e.fen);board.orient=e.col;
   Q.cur={e,c,sel:null,tries:0,done:false,busy:false};
   repBest(e);
   board.tok++;board.draw(e.fen);board.onTap=repTap;
-  repAsk(`You reached this exact position in <b>${e.hits.length} different games</b>, and every time you made the same bad move. Find a better move.`);
+  repAsk(`You made the same bad move here in <b>${e.hits.length} different games</b> (${repCount(e)}). Find a better move.`);
   if(!e.best)repBestEngine(e).catch(()=>{});
 }
 function repAsk(say){
@@ -951,15 +1169,19 @@ document.addEventListener('keydown',e=>{if(e.key==='Escape')goBack()});
   board.draw(new Chess().fen());
   fetch('puzzles.json').then(r=>r.ok?r.json():{themes:{}}).then(j=>{S.puzzles=j.themes||{};if(tab==='puzzles'&&!stack.length)renderPuzzles()}).catch(()=>{S.puzzles={}});
   loadingView('Opening your games…');
-  const [parsed,evals,part]=await Promise.all([DB.get('parsed'),DB.get('evals'),DB.get('evalsPart')]);
-  S.evals=evals||{};S.part=part||{};
-  let games=null;
-  try{const j=parsed&&JSON.parse(parsed);if(j&&j.v===3)games=j.games}catch(e){}
-  if(!games){const pgn=await DB.get('pgn');
-    if(pgn){games=await parsePGNAsync(pgn,(i,n)=>loadingView(`Reading your games… ${i} of ${n}`));saveParsed(games)}}
-  if(games){S.games=games;S.games.forEach(applyEvals);loadingView('Finding your mistakes…');await new Promise(r=>setTimeout(r,0));rebuild()}
+  const [evals,evs,scans]=await Promise.all([DB.get('evals'),DB.all('ev:'),DB.all('sc:')]);
+  S.evals=evals||{};for(const [k,v] of evs)S.evals[k.slice(3)]=v;
+  for(const [,b] of scans){for(const k of b.ok)S.scan.set(k,0);for(const k in b.bad)S.scan.set(k,b.bad[k])}
+  let games=await loadGames((i,n)=>loadingView(`Opening your games… ${i} of ${n}`));
+  if(!games.length){
+    // Games saved by an older version of the app: move them to the new storage.
+    try{const j=JSON.parse(await DB.get('parsed')||'null');if(j&&j.v===3)games=j.games}catch(e){}
+    if(!games.length){const pgn=await DB.get('pgn');if(pgn)games=await parsePGNAsync(pgn,(i,n)=>loadingView(`Reading your games… ${i} of ${n}`))}
+    if(games.length){sortGames(games);if(await saveGames(games)){await DB.del('parsed');await DB.del('pgn');await DB.del('evalsPart')}}
+  }
+  if(games.length){S.games=games;S.games.forEach(applyEvals);await rebuild((i,n)=>loadingView(`Finding your mistakes… ${i} of ${n}`))}
   showTab('lessons');
-  if(S.games.length)runEngine();
+  if(S.games.length){if(histDone())runEngine();else syncGames(S.user)}
 })();
 window.__cc={S,board,parsePGN,findMistakes,rebuild,pickPuzzles};
 })();
